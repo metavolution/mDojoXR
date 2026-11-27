@@ -1,0 +1,27 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// One static opaque BLAS in one TLAS. This bounded laboratory samples a
+// horizontal receiver grid; it is not a general scene shadow implementation.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
+layout(set = 0, binding = 1, std430) writeonly buffer Visibility { uint values[]; } outputVisibility;
+layout(push_constant) uniform Parameters {
+    vec4 originSpacing; // xyz receiver-grid origin; w grid spacing
+    vec4 towardLight;   // normalized xyz; w maximum ray distance
+    uvec4 grid;         // width, height, reserved, reserved
+} pc;
+
+void main() {
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.grid.x || p.y >= pc.grid.y) return;
+    vec3 origin = pc.originSpacing.xyz + vec3(float(p.x) * pc.originSpacing.w,
+                                               0.0, float(p.y) * pc.originSpacing.w);
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, scene,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        0xff, origin, 0.001, pc.towardLight.xyz, pc.towardLight.w);
+    while (rayQueryProceedEXT(query)) { }
+    outputVisibility.values[p.y * pc.grid.x + p.x] =
+        rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1u : 0u;
+}

@@ -1,0 +1,95 @@
+{
+  "schema": "mdojoxr.independent-room-copy.v1",
+  "id": "rooml0201",
+  "original_id": "room02s1",
+  "origin_manifest": "ORIGIN.json",
+  "files": [
+    {
+      "path": "src/app/RoomL0201Variant.h",
+      "origin": "src/app/Room02sVariant.h",
+      "sha256_at_copy": "6e19e1dce9a5ef49c28fde3b6fbb12809cf847a1cfa50c9cfcef322c2a2da182",
+      "bytes": 1250,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0101/src/app/RoomL0101Variant.h"
+    },
+    {
+      "path": "src/render/procedural/ProceduralDojoRoom.cpp",
+      "origin": "src/render/procedural/ProceduralDojoRoom.cpp",
+      "sha256_at_copy": "8ce62421ba847cf77de939563d7bc4e5be62a0f151b39c45535f111a4d7c48f0",
+      "bytes": 110074,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0101/src/render/procedural/ProceduralDojoRoom.cpp"
+    },
+    {
+      "path": "src/render/procedural/ProceduralDojoRoom.h",
+      "origin": "src/render/procedural/ProceduralDojoRoom.h",
+      "sha256_at_copy": "941b1f1b5fedd930c9d8d406c486173a89111ebadb6d901b6518860ec0f096d8",
+      "bytes": 6824,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0101/src/render/procedural/ProceduralDojoRoom.h"
+    },
+    {
+      "path": "src/render/procedural/RoomL0201Recipe.h",
+      "origin": "src/render/procedural/Room02sRecipe.h",
+      "sha256_at_copy": "e243feed5bb6032ea072f3504dfdd19a6509cee4c84db4a5e873244c2dcf128e",
+      "bytes": 1979,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0101/src/render/procedural/RoomL0101Recipe.h"
+    },
+    {
+      "path": "src/render/WorldRenderContract.h",
+      "origin": "src/render/WorldRenderContract.h",
+      "sha256_at_copy": "f8229eed2e93b1dcfb249bae2370026e6e925c8f0703187d695a149a97a05244",
+      "bytes": 21121,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0101/src/render/WorldRenderContract.h"
+    },
+    {
+      "path": "src/app/QuestRoomSelection.h",
+      "origin": "src/app/QuestRoomSelection.h",
+      "sha256_at_copy": "259d2f5a896ff8b0291e52385f0ec61f6c23da59e1b0ac48a7533893bb961c65",
+      "bytes": 7096,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0101/src/app/QuestRoomSelection.h"
+    },
+    {
+      "path": "src/app/SceneWorkloadIdentityJson.h",
+      "origin": "src/app/SceneWorkloadIdentityJson.h",
+      "sha256_at_copy": "6ecd905ab269b03a069c9c10b227757afb156127ab49d8110133e1691cb6b9a9",
+      "bytes": 17801,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0101/src/app/SceneWorkloadIdentityJson.h"
+    },
+    {
+      "path": "src/app/AppOptions.cpp",
+      "origin": "src/app/AppOptions.cpp",
+      "sha256_at_copy": "ea18a6d0f180a1070f2b20bb34077dbb45129d6961d163617881bdca84d003c0",
+      "bytes": 37928,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0101/src/app/AppOptions.cpp"
+    },
+    {
+      "path": "src/assets/style/DojoRoomStyle.cpp",
+      "origin": "src/assets/style/DojoRoomStyle.cpp",
+      "sha256_at_copy": "bcb7dc358095d3c73be104767bd9c2d3f23e3311207b167ce0c0d1ca8d9dfee7",
+      "bytes": 15966,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0101/src/assets/style/DojoRoomStyle.cpp"
+    },
+    {
+      "path": "src/tracking/DesktopTrackingSource.h",
+      "origin": "src/tracking/DesktopTrackingSource.h",
+      "role": "product-integration",
+      "source_copy": "src/tracking/DesktopTrackingSource.h",
+      "sha256_at_copy": "35ad4e8fa435a3d4c0b2fca57b2ffd7d2ce7b57a45604e672b746d5a357af2b3"
+    },
+    {
+      "path": "src/app/QuestEyeResolutionPolicy.h",
+      "origin": "src/app/QuestEyeResolutionPolicy.h",
+      "role": "product-integration",
+      "source_copy": "roomsL02/rooml0201/src/app/QuestEyeResolutionPolicy.h"
+    }
+  ],
+  "parent_id": "rooml0101",
+  "promotion_manifest": "PROMOTION.json"
+}

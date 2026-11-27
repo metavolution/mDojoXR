@@ -1,0 +1,39 @@
+#version 460
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer Current0 { float current0[]; };
+layout(set=0,binding=1,std430) readonly buffer Current1 { float current1[]; };
+layout(set=0,binding=2,std430) readonly buffer Previous0 { float previous0[]; };
+layout(set=0,binding=3,std430) readonly buffer Previous1 { float previous1[]; };
+layout(set=0,binding=4,std430) writeonly buffer OutputAtlas { float values[]; } outputAtlas;
+struct Layer { float minX,minZ,invWidth,invLength; uint nx,nz,cellCentered,padding; float factor; };
+layout(push_constant) uniform Push {
+    float originX,originZ,width,lengthM;
+    uint nx,nz,layerCount,padding;
+    Layer layers[2];
+} pc;
+float sampleCell(uint which,Layer layer,ivec2 p) {
+    p=clamp(p,ivec2(0),ivec2(int(layer.nx)-1,int(layer.nz)-1));
+    uint index=uint(p.y)*layer.nx+uint(p.x);
+    float current=which==0u ? current0[index] : current1[index];
+    float previous=which==0u ? previous0[index] : previous1[index];
+    current=isnan(current)||isinf(current) ? 0.0 : clamp(current,0.0,1.0);
+    previous=isnan(previous)||isinf(previous) ? 0.0 : clamp(previous,0.0,1.0);
+    return mix(previous,current,clamp(layer.factor,0.0,1.0));
+}
+float sampleWorld(uint which,Layer layer,vec2 world) {
+    vec2 uv=(world-vec2(layer.minX,layer.minZ))*vec2(layer.invWidth,layer.invLength);
+    if(any(lessThan(uv,vec2(0))) || any(greaterThan(uv,vec2(1)))) return 0.0;
+    vec2 grid=layer.cellCentered!=0u ? uv*vec2(layer.nx,layer.nz)-0.5 : uv*vec2(layer.nx-1u,layer.nz-1u);
+    ivec2 base=ivec2(floor(grid)); vec2 f=fract(grid);
+    float a=mix(sampleCell(which,layer,base),sampleCell(which,layer,base+ivec2(1,0)),f.x);
+    float b=mix(sampleCell(which,layer,base+ivec2(0,1)),sampleCell(which,layer,base+ivec2(1,1)),f.x);
+    return mix(a,b,f.y);
+}
+void main() {
+    uvec2 id=gl_GlobalInvocationID.xy;
+    if(id.x>=pc.nx || id.y>=pc.nz) return;
+    vec2 world=vec2(pc.originX,pc.originZ)+(vec2(id)+0.5)/vec2(pc.nx,pc.nz)*vec2(pc.width,pc.lengthM);
+    float wet=0.0;
+    for(uint i=0u;i<pc.layerCount;i++) wet=max(wet,sampleWorld(i,pc.layers[i],world));
+    outputAtlas.values[id.y*pc.nx+id.x]=wet;
+}

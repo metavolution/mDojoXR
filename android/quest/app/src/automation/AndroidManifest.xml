@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Diagnostic package only: synthetic input works without Touch controllers.
+         Advertise hands-compatible launch so Horizon's controller launch check
+         does not gate unattended tests. No hand poses are requested or recorded. -->
+    <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
+    <uses-feature android:name="oculus.software.handtracking" android:required="false" />
+    <application>
+        <meta-data android:name="com.oculus.handtracking.version" android:value="V2.0" />
+    </application>
+</manifest>

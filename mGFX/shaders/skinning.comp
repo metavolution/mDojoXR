@@ -1,0 +1,74 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Vertex {
+    float px, py, pz;
+    float nx, ny, nz;
+    float u, v;
+    vec4 color;
+    vec4 tangent;
+    uvec4 joints;
+    vec4 weights;
+};
+
+layout(scalar, binding = 0) readonly buffer JointBuffer {
+    mat4 joints[];
+};
+
+layout(scalar, binding = 1) readonly buffer InVertexBuffer {
+    Vertex inVertices[];
+};
+
+layout(scalar, binding = 2) writeonly buffer OutVertexBuffer {
+    Vertex outVertices[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint vertexCount;
+    uint jointOffset;
+    uint inVertexOffset;
+    uint outVertexOffset;
+} pc;
+
+vec3 safeNormalizeOr(vec3 v, vec3 fallback) {
+    float lenSq = dot(v, v);
+    if (lenSq > 1e-12 && !isnan(lenSq) && !isinf(lenSq)) {
+        return v * inversesqrt(lenSq);
+    }
+    return fallback;
+}
+
+void main() {
+    uint gID = gl_GlobalInvocationID.x;
+    if (gID >= pc.vertexCount) return;
+
+    uint inIdx = pc.inVertexOffset + gID;
+    uint outIdx = pc.outVertexOffset + gID;
+
+    Vertex v = inVertices[inIdx];
+
+    float weightSum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
+    mat4 skinMat = (weightSum > 1e-6 && !isnan(weightSum) && !isinf(weightSum))
+        ? (v.weights.x * joints[pc.jointOffset + v.joints.x] +
+           v.weights.y * joints[pc.jointOffset + v.joints.y] +
+           v.weights.z * joints[pc.jointOffset + v.joints.z] +
+           v.weights.w * joints[pc.jointOffset + v.joints.w])
+        : mat4(1.0);
+
+    vec4 localPos = vec4(v.px, v.py, v.pz, 1.0);
+    vec3 skinnedPos = (skinMat * localPos).xyz;
+
+    vec3 localNorm = vec3(v.nx, v.ny, v.nz);
+    vec3 skinnedNorm = safeNormalizeOr(mat3(skinMat) * localNorm, vec3(0.0, 1.0, 0.0));
+
+    vec3 localTan = v.tangent.xyz;
+    vec3 skinnedTan = safeNormalizeOr(mat3(skinMat) * localTan, vec3(1.0, 0.0, 0.0));
+
+    v.px = skinnedPos.x; v.py = skinnedPos.y; v.pz = skinnedPos.z;
+    v.nx = skinnedNorm.x; v.ny = skinnedNorm.y; v.nz = skinnedNorm.z;
+    v.tangent = vec4(skinnedTan, v.tangent.w);
+
+    outVertices[outIdx] = v;
+}

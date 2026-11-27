@@ -1,0 +1,46 @@
+@PACKAGE_INIT@
+
+# Full declared identity; CMake's package-version comparison uses numeric 0.2.0.
+set(mGFX_VERSION_STRING "@MGFX_VERSION_STRING@")
+set(mGFX_VERSION_LABEL "@MGFX_VERSION_LABEL@")
+
+set(mGFX_FOUND TRUE)
+set(mGFX_core_FOUND TRUE)
+foreach(_mgfx_component IN LISTS mGFX_FIND_COMPONENTS)
+    if(NOT _mgfx_component STREQUAL "core")
+        set(mGFX_${_mgfx_component}_FOUND FALSE)
+        if(mGFX_FIND_REQUIRED_${_mgfx_component})
+            set(mGFX_NOT_FOUND_MESSAGE
+                "mGFX component '${_mgfx_component}' is not installed; this package exports core only")
+        endif()
+    endif()
+endforeach()
+check_required_components(mGFX)
+if(NOT mGFX_FOUND)
+    return()
+endif()
+
+# The installed interface depends on a consumer-resolved GLM, not the source
+# or build directory selected by the producing build. Never fetch on consumption.
+if(NOT TARGET glm::glm)
+    find_package(glm CONFIG QUIET)
+endif()
+if(NOT TARGET glm::glm)
+    if(TARGET glm)
+        add_library(glm::glm INTERFACE IMPORTED)
+        set_property(TARGET glm::glm PROPERTY INTERFACE_LINK_LIBRARIES glm)
+    else()
+        find_path(_mgfx_glm_include_dir NAMES glm/glm.hpp)
+        if(NOT _mgfx_glm_include_dir)
+            set(mGFX_FOUND FALSE)
+            set(mGFX_NOT_FOUND_MESSAGE
+                "mGFX core requires a GLM package or a header tree containing glm/glm.hpp")
+            return()
+        endif()
+        add_library(glm::glm INTERFACE IMPORTED)
+        set_property(TARGET glm::glm PROPERTY
+            INTERFACE_INCLUDE_DIRECTORIES "${_mgfx_glm_include_dir}")
+    endif()
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/mGFXTargets.cmake")

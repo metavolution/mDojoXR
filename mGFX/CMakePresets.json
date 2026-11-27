@@ -1,0 +1,178 @@
+{
+  "version": 4,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "core-system",
+      "displayName": "mGFX core - system dependencies",
+      "description": "Offline-capable CPU/core validation. Requires an installed GLM package/header tree only.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build/mgfx-core-system",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "MGFX_DEPENDENCY_PROVIDER": "SYSTEM",
+        "MGFX_BUILD_TESTS": "ON",
+        "MGFX_BUILD_SCENE": "OFF",
+        "MGFX_BUILD_BACKEND": "OFF",
+        "MGFX_BUILD_EPI_INTEGRATION": "OFF",
+        "MGFX_BUILD_DEMO": "OFF",
+        "MGFX_BUILD_ENGINE_MINIMAL": "OFF",
+        "MGFX_USE_USD": "OFF",
+        "MGFX_ENABLE_XR": "OFF",
+        "MGFX_ENABLE_PROC2A": "OFF",
+        "MGFX_ENABLE_PROC2B": "OFF"
+      }
+    },
+    {
+      "name": "sculpture-domain-system",
+      "inherits": "core-system",
+      "displayName": "epiC sculpture domain - system dependencies",
+      "description": "Builds the renderer-free sculpture preset inspector using checkout-local epiC and system dependencies.",
+      "binaryDir": "${sourceDir}/../build/mgfx-sculpture-domain-system",
+      "cacheVariables": {
+        "MGFX_BUILD_TESTS": "OFF",
+        "MGFX_BUILD_SCULPTURE_DOMAIN": "ON",
+        "MGFX_BUILD_ANDROID_POST_SHADERS": "OFF"
+      }
+    },
+    {
+      "name": "desktop-minimal-system",
+      "inherits": "core-system",
+      "displayName": "mGFX minimal desktop sample - system dependencies",
+      "description": "Builds the minimal desktop sample with the full renderer and shared shaders, excluding Android post and bloom artifacts.",
+      "binaryDir": "${sourceDir}/../build/mgfx-desktop-minimal-system",
+      "cacheVariables": {
+        "MGFX_BUILD_TESTS": "OFF",
+        "MGFX_BUILD_SCENE": "ON",
+        "MGFX_BUILD_BACKEND": "ON",
+        "MGFX_BUILD_ENGINE_MINIMAL": "ON",
+        "MGFX_BUILD_ANDROID_POST_SHADERS": "OFF",
+        "MGFX_ENABLE_NATURE_RECIPE": "OFF",
+        "MGFX_ENABLE_NATURE_MATERIAL": "OFF",
+        "MGFX_BUILD_WATER_METHODS": "OFF",
+        "MGFX_BUILD_WATER_GALLERY": "OFF",
+        "MGFX_BUILD_VOLCANIC_WORLD": "OFF",
+        "MGFX_BUILD_FOREST_OPUS": "OFF",
+        "MGFX_BUILD_ISLAND01": "OFF",
+        "MGFX_BUILD_NATURE_EXAMPLES": "OFF",
+        "MGFX_BUILD_NATURE_RAY_LAB": "OFF",
+        "MGFX_BUILD_TERRAIN_LAYERS_DEMO": "OFF",
+        "MGFX_ENABLE_IMPLICIT_GBUFFER": "OFF",
+        "MGFX_ENABLE_HZB_GATHER": "OFF"
+      }
+    },
+    {
+      "name": "core-fetch",
+      "inherits": "core-system",
+      "displayName": "mGFX core - pinned FetchContent",
+      "description": "CPU/core validation using pinned upstream dependency sources.",
+      "binaryDir": "${sourceDir}/../build/mgfx-core-fetch",
+      "cacheVariables": {
+        "MGFX_DEPENDENCY_PROVIDER": "FETCH"
+      }
+    },
+    {
+      "name": "authoring-system",
+      "inherits": "core-system",
+      "displayName": "epiC authoring - renderer-free system dependencies",
+      "description": "Reserved authoring request: currently unsupported because the epiC program requires the renderer and parent application sources.",
+      "binaryDir": "${sourceDir}/../build/epic-authoring-system",
+      "cacheVariables": {
+        "MGFX_BUILD_TESTS": "OFF",
+        "MGFX_BUILD_EPI_INTEGRATION": "ON"
+      }
+    },
+    {
+      "name": "full-auto",
+      "displayName": "mGFX full - prefer system, fetch missing",
+      "description": "Desktop Vulkan development build, preferring system dependencies and fetching missing sources.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build/mgfx-full-auto",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "MGFX_DEPENDENCY_PROVIDER": "AUTO",
+        "MGFX_BUILD_TESTS": "ON",
+        "MGFX_BUILD_SCENE": "ON",
+        "MGFX_BUILD_BACKEND": "ON",
+        "MGFX_BUILD_EPI_INTEGRATION": "OFF",
+        "MGFX_BUILD_DEMO": "ON",
+        "MGFX_ENABLE_XR": "OFF"
+      }
+    },
+    {
+      "name": "authoring-tests-system",
+      "inherits": "authoring-system",
+      "displayName": "epiC authoring contracts - system dependencies",
+      "binaryDir": "${sourceDir}/../build/epic-authoring-tests-system",
+      "cacheVariables": {
+        "MGFX_BUILD_TESTS": "ON"
+      },
+      "description": "Reserved authoring contract request; renderer-free authoring is not yet implemented."
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "sculpture-domain-system",
+      "configurePreset": "sculpture-domain-system",
+      "targets": ["mgfx_epi_sculpt_preset_inspect"],
+      "jobs": 2
+    },
+    {
+      "name": "desktop-minimal-system",
+      "configurePreset": "desktop-minimal-system",
+      "targets": ["mgfx_demo_engine_minimal"],
+      "jobs": 2
+    },
+    {
+      "name": "core-system",
+      "configurePreset": "core-system",
+      "jobs": 2
+    },
+    {
+      "name": "core-fetch",
+      "configurePreset": "core-fetch",
+      "jobs": 2
+    },
+    {
+      "name": "full-auto",
+      "configurePreset": "full-auto",
+      "jobs": 2
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "core-system",
+      "configurePreset": "core-system",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "mgfx-core"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "core-fetch",
+      "configurePreset": "core-fetch",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "mgfx-core"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    }
+  ]
+}

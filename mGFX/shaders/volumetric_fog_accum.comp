@@ -1,0 +1,100 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Note: accum is bound at binding 1
+layout(set = 1, binding = 1, rgba16f) uniform image3D outAccum;
+layout(set = 1, binding = 0, rgba16f) uniform readonly image3D inInject;
+
+// Full renderer ViewBlock — must match mesh.frag / RenderSchema.h byte-for-byte (std140).
+layout(set = 0, binding = 2, std140) uniform ViewBlock {
+    mat4 viewProjection;
+    mat4 lightSpaceMatrices[3];
+    mat4 shadowLightMatrices[4];
+    vec4 cascadeSplits;
+    vec4 eyePosWorld;
+    vec4 shadowAtlasParams;
+    mat4 invViewProjection;
+    vec4 volParams;
+    vec4 volTint;
+    vec4 sunDirParam;
+    vec4 sunColorScatter;
+    vec4 weatherParams;
+    vec4 windParams;
+    mat4 prevViewProjection;
+    vec4 jitterParams;
+} view;
+
+const float Z_NEAR = 0.1;
+const float Z_FAR = 100.0;
+const ivec3 GRID_SIZE = ivec3(160, 90, 64);
+
+float getSliceDepth(float zSlice) {
+    return Z_NEAR * pow(Z_FAR / Z_NEAR, zSlice);
+}
+
+vec4 sanitizeSliceProps(vec4 p) {
+    vec4 safe = mix(mix(p, vec4(0.0), isnan(p)), vec4(0.0), isinf(p));
+    return vec4(clamp(safe.rgb, vec3(0.0), vec3(65504.0)),
+                clamp(safe.a, 0.0, 64.0));
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    if (coord.x >= GRID_SIZE.x || coord.y >= GRID_SIZE.y) return;
+
+    // The grid is sliced by forward depth, but each medium interval is along
+    // an oblique camera ray. Use homogeneous unprojection to avoid dividing by
+    // a tiny far-plane w; this agrees with injection's ray geometry.
+    vec2 ndc = (vec2(coord) + 0.5) / vec2(GRID_SIZE.xy) * 2.0 - 1.0;
+    vec4 farPoint = view.invViewProjection * vec4(ndc, 1.0, 1.0);
+    vec4 farCenter = view.invViewProjection * vec4(0.0, 0.0, 1.0, 1.0);
+    vec3 rayDir = normalize(farPoint.xyz - view.eyePosWorld.xyz * farPoint.w);
+    vec3 forward = normalize(farCenter.xyz - view.eyePosWorld.xyz * farCenter.w);
+    float rayDistanceScale = 1.0 / max(dot(rayDir, forward), 1e-3);
+
+    vec4 accum = vec4(0.0, 0.0, 0.0, 1.0); // rgb = scattered light, a = transmittance
+    
+    // Because getSliceDepth((z + 1) / N) = Z_NEAR * (Z_FAR / Z_NEAR)^((z + 1) / N),
+    // consecutive slice depths satisfy currentDepth = lastDepth * sliceDepthRatio,
+    // eliminating 64 transcendental pow() calls per (x, y) column.
+    const float sliceDepthRatio = pow(Z_FAR / Z_NEAR, 1.0 / float(GRID_SIZE.z));
+    float lastDepth = Z_NEAR;
+
+    for (int z = 0; z < GRID_SIZE.z; ++z) {
+        ivec3 fetchCoord = ivec3(coord.x, coord.y, z);
+        float currentDepth = lastDepth * sliceDepthRatio;
+        float stepSize = (currentDepth - lastDepth) * rayDistanceScale;
+        lastDepth = currentDepth;
+
+        // Once cumulative transmittance saturates below 1e-4, further slices
+        // cannot contribute visible in-scattered light; clamp transmittance to
+        // 0.0 and skip the 3D inInject imageLoad and transcendental exp().
+        if (accum.a <= 1e-4) {
+            accum.a = 0.0;
+            imageStore(outAccum, fetchCoord, accum);
+            continue;
+        }
+
+        vec4 sliceProps = sanitizeSliceProps(imageLoad(inInject, fetchCoord)); // rgb = scattering, a = extinction
+        
+        // Exact constant-cell integration: exp(-sigma * ds) and
+        // integral(exp(-sigma * s), 0..ds). The series avoids subtractive
+        // cancellation and supplies the sigma -> 0 limit.
+        float sigma = max(sliceProps.a, 0.0);
+        float opticalDepth = sigma * stepSize;
+        float transmittance = exp(-opticalDepth);
+        float integral = opticalDepth < 1e-3
+            ? stepSize * (1.0 - 0.5 * opticalDepth + opticalDepth * opticalDepth / 6.0)
+            : (1.0 - transmittance) / sigma;
+        vec3 scattering = sliceProps.rgb * integral;
+        
+        // Add scattered light attenuated by previous transmittance
+        accum.rgb += scattering * accum.a;
+        accum.a *= transmittance;
+        if (accum.a <= 1e-4) {
+            accum.a = 0.0;
+        }
+        
+        imageStore(outAccum, fetchCoord, accum);
+    }
+}

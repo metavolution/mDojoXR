@@ -1,0 +1,86 @@
+#version 460
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(constant_id = 0) const bool useGatherReduction = false;
+
+layout(set = 0, binding = 0) uniform sampler2D inDepth;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D outDepth;
+
+layout(push_constant) uniform PushConstants {
+    vec2 invOutResolution;
+} pc;
+
+float conservativeHZBDepth(float depth) {
+    // Unknown depth cannot prove occlusion. Standard Z uses 1 as far.
+    return (isnan(depth) || isinf(depth)) ? 1.0 : depth;
+}
+
+float reduceHZB2x2(ivec2 first, ivec2 inSize) {
+    float maxDepth = 0.0;
+    if (useGatherReduction) {
+        // Each source descriptor is a single-mip view. This coordinate puts
+        // the gather footprint over the four texels beginning at first.
+        vec2 uv = (vec2(first) + vec2(1.0)) / vec2(inSize);
+        vec4 depths = textureGather(inDepth, uv, 0);
+        for (int i = 0; i < 4; ++i) {
+            maxDepth = max(maxDepth, conservativeHZBDepth(depths[i]));
+        }
+    } else {
+        // Keep the reference's row-major maximum and per-texel sanitization.
+        maxDepth = max(maxDepth, conservativeHZBDepth(texelFetch(inDepth, first, 0).r));
+        maxDepth = max(maxDepth, conservativeHZBDepth(texelFetch(inDepth, first + ivec2(1, 0), 0).r));
+        maxDepth = max(maxDepth, conservativeHZBDepth(texelFetch(inDepth, first + ivec2(0, 1), 0).r));
+        maxDepth = max(maxDepth, conservativeHZBDepth(texelFetch(inDepth, first + ivec2(1, 1), 0).r));
+    }
+    return maxDepth;
+}
+
+void main() {
+    ivec2 outPos = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = imageSize(outDepth);
+    if (outPos.x >= outSize.x || outPos.y >= outSize.y) return;
+
+    ivec2 inSize = textureSize(inDepth, 0);
+    if (all(equal(inSize, outSize))) {
+        // Mip 0 is a sanitized copy. Avoid general integer footprint division
+        // and dynamic loops for every full-resolution depth texel.
+        float depth = conservativeHZBDepth(texelFetch(inDepth, outPos, 0).r);
+        imageStore(outDepth, outPos, vec4(max(0.0, depth), 0.0, 0.0, 0.0));
+        return;
+    }
+    if (all(equal(inSize - outSize, outSize))) {
+        // Exact even halving has a fixed 2x2 footprint. Subtraction tests the
+        // shape without overflowing 2*outSize; admitted coordinates double
+        // safely because they remain strictly inside the input extent.
+        float depth = reduceHZB2x2(outPos + outPos, inSize);
+        imageStore(outDepth, outPos, vec4(depth, 0.0, 0.0, 0.0));
+        return;
+    }
+    // Each output texel represents its NORMALIZED footprint, including every
+    // overlapping input texel. For 5 -> 2, input texel 2 belongs to BOTH bins.
+    // Mip 0 has equal input/output extents and therefore copies exactly one texel.
+    // Quotient/remainder arithmetic avoids floating boundary rounding and the
+    // large outPos*inSize product. The host supplies equal or adjacent mip sizes:
+    // the remainder is at most one and each footprint is at most 3x3 texels.
+    ivec2 quotient = inSize / outSize;
+    ivec2 remainder = inSize % outSize;
+    ivec2 first = outPos * quotient + (outPos * remainder) / outSize;
+    ivec2 next = outPos + ivec2(1);
+    ivec2 end = next * quotient +
+        (next * remainder + outSize - ivec2(1)) / outSize;
+    float maxDepth = 0.0;
+    if (useGatherReduction && all(equal(end - first, ivec2(2)))) {
+        maxDepth = reduceHZB2x2(first, inSize);
+    } else {
+        // Degenerate dimensions and wider odd footprints retain the
+        // exact integer-footprint reference.
+        for (int y = first.y; y < end.y; ++y) {
+            for (int x = first.x; x < end.x; ++x) {
+                float depth = conservativeHZBDepth(texelFetch(inDepth, ivec2(x, y), 0).r);
+                maxDepth = max(maxDepth, depth);
+            }
+        }
+    }
+
+    imageStore(outDepth, outPos, vec4(maxDepth, 0.0, 0.0, 0.0));
+}

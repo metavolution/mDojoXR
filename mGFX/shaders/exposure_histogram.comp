@@ -1,0 +1,48 @@
+#version 460
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) uniform sampler2D hdrColor;
+
+layout(set = 0, binding = 1, std430) buffer HistogramBlock {
+    uint bins[256];
+};
+
+layout(push_constant) uniform Push {
+    float minLogLum;
+    float inverseLogLumRange;
+    float timeDelta;
+    float adaptationSpeed;
+    float darkeningSpeed;
+    float minimumGain;
+    float maximumGain;
+    float targetLuminance;
+} pc;
+
+shared uint sharedBins[256];
+
+void main() {
+    uint localIndex = gl_LocalInvocationIndex;
+    sharedBins[localIndex] = 0;
+    barrier();
+
+    ivec2 texelPos = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(hdrColor, 0);
+
+    if (texelPos.x < size.x && texelPos.y < size.y) {
+        vec3 color = texelFetch(hdrColor, texelPos, 0).rgb;
+        float lum = dot(color, vec3(0.2126, 0.7152, 0.0722));
+        
+        if (lum > 0.0001 && !isnan(lum) && !isinf(lum)) {
+            float logLum = clamp(log2(lum), pc.minLogLum, pc.minLogLum + 1.0 / pc.inverseLogLumRange);
+            float binFloat = (logLum - pc.minLogLum) * pc.inverseLogLumRange * 255.0;
+            uint binIndex = clamp(uint(binFloat), 0, 255);
+            atomicAdd(sharedBins[binIndex], 1);
+        }
+    }
+    
+    barrier();
+    uint localCount = sharedBins[localIndex];
+    if (localCount > 0u) {
+        atomicAdd(bins[localIndex], localCount);
+    }
+}

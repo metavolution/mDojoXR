@@ -1,0 +1,90 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+//!variant MGFX_TEMPORAL_SEPARATE_DEPTH=1
+
+#include "mgfx/TemporalMotionContract.h"
+
+#ifndef MGFX_TEMPORAL_SEPARATE_DEPTH
+#define MGFX_TEMPORAL_SEPARATE_DEPTH 0
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D inHdr;
+layout(set = 0, binding = 1) uniform sampler2D inMotion;
+layout(set = 0, binding = 2) uniform sampler2D inHistory;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outResolved;
+layout(set = 0, binding = 4) uniform sampler2D inDepth;
+layout(set = 0, binding = 5) uniform sampler2D inHistoryDepth;
+layout(set = 0, binding = 6, r32f) uniform writeonly image2D outHistoryDepth;
+#if MGFX_TEMPORAL_SEPARATE_DEPTH
+layout(set = 0, binding = 7) uniform sampler2D inExpectedPreviousDepth;
+#endif
+layout(push_constant) uniform TAAFrame { uint useHistory; } taaFrame;
+
+bool finiteFloat(float v) { return !isnan(v) && !isinf(v); }
+bool validDepth(float v) { return finiteFloat(v) && v >= 0.0 && v < 1.0; }
+vec3 sanitizeHDR(vec3 c) {
+    vec3 safe = mix(mix(c, vec3(0.0), isnan(c)), vec3(0.0), isinf(c));
+    return clamp(safe, vec3(0.0), vec3(65504.0));
+}
+vec3 toYCoCg(vec3 c) {
+    return vec3(dot(c, vec3(0.25, 0.5, 0.25)), dot(c, vec3(0.5, 0.0, -0.5)),
+                dot(c, vec3(-0.25, 0.5, -0.25)));
+}
+vec3 fromYCoCg(vec3 c) { return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(inHdr, 0);
+    if (any(greaterThanEqual(pixel, size))) return;
+
+    vec4 current = texelFetch(inHdr, pixel, 0);
+    current.rgb = sanitizeHDR(current.rgb);
+    if (!finiteFloat(current.a)) current.a = 1.0;
+    float currentDepth = texelFetch(inDepth, pixel, 0).r;
+    // Both observations are recorded even for a cold resolve; settlement
+    // publishes the pair only when this submission is accepted.
+    imageStore(outHistoryDepth, pixel, vec4(currentDepth, 0.0, 0.0, 0.0));
+    if (taaFrame.useHistory == 0u) {
+        imageStore(outResolved, pixel, current);
+        return;
+    }
+
+    vec4 motion = texelFetch(inMotion, pixel, 0);
+#if MGFX_TEMPORAL_SEPARATE_DEPTH
+    float expectedDepth = texelFetch(inExpectedPreviousDepth, pixel, 0).r;
+    bool observationValid = validDepth(expectedDepth);
+#else
+    float expectedDepth = motion.z;
+    bool observationValid = finiteFloat(motion.w) && motion.w > 0.5 && validDepth(expectedDepth);
+#endif
+    vec2 previousUV = (vec2(pixel) + 0.5) / vec2(size) - motion.xy;
+    bool inside = all(greaterThanEqual(previousUV, vec2(0.0))) &&
+                  all(lessThan(previousUV, vec2(1.0)));
+    if (!observationValid || !validDepth(currentDepth) || !finiteFloat(motion.x) ||
+        !finiteFloat(motion.y) || !inside) {
+        imageStore(outResolved, pixel, current);
+        return;
+    }
+    ivec2 previousPixel = ivec2(previousUV * vec2(size));
+    float previousDepth = texelFetch(inHistoryDepth, previousPixel, 0).r;
+    if (!validDepth(previousDepth) ||
+        abs(previousDepth - expectedDepth) > MGFX_TEMPORAL_DEPTH_TOLERANCE) {
+        imageStore(outResolved, pixel, current);
+        return;
+    }
+
+    vec3 lo = vec3(1e30), hi = vec3(-1e30);
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
+            vec3 c = toYCoCg(sanitizeHDR(texelFetch(inHdr, q, 0).rgb));
+            lo = min(lo, c);
+            hi = max(hi, c);
+        }
+    }
+    vec4 previous = texelFetch(inHistory, previousPixel, 0);
+    if (!finiteFloat(previous.a)) previous.a = current.a;
+    previous.rgb = fromYCoCg(clamp(toYCoCg(sanitizeHDR(previous.rgb)), lo, hi));
+    imageStore(outResolved, pixel, mix(current, previous, 0.9));
+}

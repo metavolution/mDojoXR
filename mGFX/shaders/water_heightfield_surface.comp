@@ -1,0 +1,438 @@
+// shaders/water_heightfield_surface.comp — Shared GPU height-field + volumetric
+// 4-sided skirt surface derivation for mGFX / epiC water exhibition rooms.
+//
+// Converts compact solver field observations (scalar height, Gerstner float4,
+// choppy spectral displacement float4, masked FDTD ripple height, wet/dry SWE
+// state float4 + bathymetry bed, or D2Q9 LBM macroscopic float4 + solid mask)
+// directly into DeviceLocal 96-byte mgfx::vk::Vertex streams (n*n surface
+// vertices + 8*n extruded side-skirt vertices) in a single compute dispatch
+// with zero CPU vertex synthesis, zero static-IBO re-uploads, and zero O(V)
+// host bounding-sphere scans.
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PrimaryField {
+    uint primaryWords[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer AuxField {
+    uint auxWords[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer VertexOutput {
+    uint vertexWords[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint gridAxis;     // n (surface vertices per axis; total output = n*n + 8*n)
+    uint mode;         // 0=Scalar, 1=Gerstner4, 2=Spectral4, 3=RippleMasked, 4=Shallow4, 5=Lattice4
+    uint auxKind;      // 0=None, 1=FloatBedField, 2=ByteMaskPackedUint
+    uint flags;        // reserved
+
+    float tankHalf;    // half-extent in X/Z metres
+    float meanLevel;   // reference water surface Y above tank floor
+    float heightGain;  // displacement / relief gain
+    float auxGain;     // secondary gain (e.g. vorticity gain or caustic extinction)
+
+    float defaultBedY; // skirt bottom Y when auxKind != 1
+    float param0;      // mode tuning (e.g. dry bed sink offset for SWE)
+    float param1;      // mode tuning
+    float param2;      // mode tuning
+} pc;
+
+float sanitizeFloat(float v, float fallback) {
+    return (isnan(v) || isinf(v)) ? fallback : v;
+}
+
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    const float lenSq = dot(v, v);
+    if (!(lenSq > 1e-12) || isnan(lenSq) || isinf(lenSq)) {
+        return fallback;
+    }
+    return v * inversesqrt(lenSq);
+}
+
+float gridCoord(uint index, uint axisCount, float halfExtent) {
+    return (axisCount > 1u)
+        ? (-halfExtent + 2.0 * halfExtent * float(index) / float(axisCount - 1u))
+        : 0.0;
+}
+
+float readPrimaryFloat(uint idx) {
+    return sanitizeFloat(uintBitsToFloat(primaryWords[idx]), 0.0);
+}
+
+vec4 readPrimaryFloat4(uint idx) {
+    const uint b = idx * 4u;
+    return vec4(
+        sanitizeFloat(uintBitsToFloat(primaryWords[b + 0u]), 0.0),
+        sanitizeFloat(uintBitsToFloat(primaryWords[b + 1u]), 0.0),
+        sanitizeFloat(uintBitsToFloat(primaryWords[b + 2u]), 0.0),
+        sanitizeFloat(uintBitsToFloat(primaryWords[b + 3u]), 0.0));
+}
+
+float readAuxFloat(uint idx) {
+    return sanitizeFloat(uintBitsToFloat(auxWords[idx]), pc.defaultBedY);
+}
+
+uint readAuxByte(uint idx) {
+    const uint word = auxWords[idx >> 2u];
+    return (word >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+// Mirrors epi_sculpt::evalWaveSlopeCausticFocus in ExperimentGpuDerivationExecutor.h
+float evalWaveSlopeCausticFocus(
+    float hx,
+    float hz,
+    float laplacian,
+    float waterDepth,
+    float extinctionCoeff) {
+    const float safeDepth = max(waterDepth, 0.02);
+    const float lensConvergence = clamp(-laplacian * safeDepth * 0.38, -0.65, 0.82);
+    const float invJacobian = 1.0 / max(1.0 - lensConvergence, 0.22);
+    const float slopeEnergy = sqrt(hx * hx + hz * hz);
+    const float rawFocus = max(invJacobian - 1.0, 0.0)
+        + slopeEnergy * 0.45 * clamp(-laplacian * 0.12, 0.0, 1.0);
+    const float depthAttenuation = exp(-extinctionCoeff * safeDepth);
+    return clamp(rawFocus * depthAttenuation, 0.0, 1.5);
+}
+
+// Mirrors epi_sculpt::evalShorelineDepthFoam in ExperimentGpuDerivationExecutor.h
+float evalShorelineDepthFoam(
+    float waterDepth,
+    float waveSlopeSquared,
+    float crestCurvature,
+    float foamDepthThreshold) {
+    const float safeThreshold = max(foamDepthThreshold, 0.02);
+    const float proximity = clamp(1.0 - waterDepth / safeThreshold, 0.0, 1.0);
+    const float smoothProx = proximity * proximity * (3.0 - 2.0 * proximity);
+    const float agitation = clamp(
+        0.45 + 1.6 * sqrt(max(waveSlopeSquared, 0.0)) + 0.55 * crestCurvature,
+        0.35, 1.35);
+    return clamp(smoothProx * agitation, 0.0, 1.0);
+}
+
+float sampleRippleHeight(uint x, uint z, uint n) {
+    const uint idx = z * n + x;
+    if (pc.auxKind == 2u && readAuxByte(idx) != 0u) {
+        return 0.0;
+    }
+    return readPrimaryFloat(idx) * pc.heightGain;
+}
+
+// Fast position-only query for central-difference normal/tangent neighbors.
+vec3 evalPositionOnly(uint x, uint z, uint n) {
+    const uint idx = z * n + x;
+    const float wx = gridCoord(x, n, pc.tankHalf);
+    const float wz = gridCoord(z, n, pc.tankHalf);
+
+    if (pc.mode == 1u) {
+        const vec4 p = readPrimaryFloat4(idx);
+        return vec3(
+            clamp(p.x, -pc.tankHalf, pc.tankHalf),
+            pc.meanLevel + p.y,
+            clamp(p.z, -pc.tankHalf, pc.tankHalf));
+    }
+    if (pc.mode == 2u) {
+        const vec4 d = readPrimaryFloat4(idx);
+        const float invHalf = 1.0 / max(pc.tankHalf, 1e-4);
+        const float u = wx * invHalf;
+        const float w = wz * invHalf;
+        const float window = 1.0 - smoothstep(0.86, 0.995, max(abs(u), abs(w)));
+        return vec3(
+            clamp(wx + window * d.x, -pc.tankHalf, pc.tankHalf),
+            pc.meanLevel + d.y,
+            clamp(wz + window * d.z, -pc.tankHalf, pc.tankHalf));
+    }
+    if (pc.mode == 3u) {
+        return vec3(wx, pc.meanLevel + sampleRippleHeight(x, z, n), wz);
+    }
+    if (pc.mode == 4u) {
+        const vec4 st = readPrimaryFloat4(idx);
+        const float bed = (pc.auxKind == 1u) ? readAuxFloat(idx) : pc.defaultBedY;
+        const bool wet = st.x > 0.003;
+        return vec3(wx, wet ? (bed + st.x) : (bed - pc.param0), wz);
+    }
+    if (pc.mode == 5u) {
+        const vec4 m = readPrimaryFloat4(idx);
+        const bool solid = (pc.auxKind == 2u) && (readAuxByte(idx) != 0u);
+        const float relief = solid ? 0.0 : clamp((m.x - 1.0) * pc.heightGain, -0.06, 0.06);
+        return vec3(wx, pc.meanLevel + relief, wz);
+    }
+
+    // Mode 0: generic scalar height field
+    const float h = readPrimaryFloat(idx) * pc.heightGain;
+    return vec3(wx, pc.meanLevel + h, wz);
+}
+
+void evalSurfacePoint(uint x, uint z, uint n, out vec3 pos, out vec4 col, out float bedY) {
+    const uint idx = z * n + x;
+    const float wx = gridCoord(x, n, pc.tankHalf);
+    const float wz = gridCoord(z, n, pc.tankHalf);
+    bedY = (pc.auxKind == 1u) ? readAuxFloat(idx) : pc.defaultBedY;
+
+    if (pc.mode == 1u) {
+        // Gerstner trochoidal wave sum (Float4: x, y, z, crest)
+        const vec4 p = readPrimaryFloat4(idx);
+        pos = vec3(
+            clamp(p.x, -pc.tankHalf, pc.tankHalf),
+            pc.meanLevel + p.y,
+            clamp(p.z, -pc.tankHalf, pc.tankHalf));
+        const float foam = smoothstep(0.28, 0.84, p.w) * 0.78;
+        const float crestGlow = clamp(p.y * 1.4, 0.0, 0.22);
+        const vec4 clearTint = vec4(
+            0.96 + crestGlow * 0.5,
+            0.99 + crestGlow * 0.7,
+            1.00 + crestGlow * 0.8,
+            1.0);
+        col = mix(clearTint, vec4(1.48, 1.54, 1.60, 0.20), foam);
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        // Spectral FFT ocean (Float4: dx, dy, dz, 0) + periodic Jacobian fold foam
+        const vec4 d = readPrimaryFloat4(idx);
+        const float invHalf = 1.0 / max(pc.tankHalf, 1e-4);
+        const float u = wx * invHalf;
+        const float w = wz * invHalf;
+        const float window = 1.0 - smoothstep(0.86, 0.995, max(abs(u), abs(w)));
+        const uint xl = z * n + ((x > 0u) ? (x - 1u) : (n - 1u));
+        const uint xr = z * n + ((x + 1u) % n);
+        const uint zd = ((z > 0u) ? (z - 1u) : (n - 1u)) * n + x;
+        const uint zu = ((z + 1u) % n) * n + x;
+        const float twoSpacing = max(4.0 * pc.tankHalf / float(max(n - 1u, 1u)), 1e-5);
+        const vec4 dxl = readPrimaryFloat4(xl);
+        const vec4 dxr = readPrimaryFloat4(xr);
+        const vec4 dzd = readPrimaryFloat4(zd);
+        const vec4 dzu = readPrimaryFloat4(zu);
+        const float jxx = 1.0 + (dxr.x - dxl.x) / twoSpacing;
+        const float jzz = 1.0 + (dzu.z - dzd.z) / twoSpacing;
+        const float jxz = (dzu.x - dzd.x) / twoSpacing;
+        const float jzx = (dxr.z - dxl.z) / twoSpacing;
+        const float jacobian = jxx * jzz - jxz * jzx;
+        pos = vec3(
+            clamp(wx + window * d.x, -pc.tankHalf, pc.tankHalf),
+            pc.meanLevel + d.y,
+            clamp(wz + window * d.z, -pc.tankHalf, pc.tankHalf));
+        const float foam = clamp((0.82 - jacobian) / 0.45, 0.0, 1.0) * 0.82;
+        const float crestScatter = clamp(d.y * 1.6, 0.0, 0.20);
+        const vec4 baseTint = vec4(
+            0.92 + crestScatter * 0.4,
+            0.97 + crestScatter * 0.7,
+            1.00 + crestScatter * 0.8,
+            1.0);
+        col = mix(baseTint, vec4(1.48, 1.54, 1.60, 0.18), foam);
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        // 2D FDTD ripple wave tank + ray-tube caustic focus
+        const float h = sampleRippleHeight(x, z, n);
+        const float hL = sampleRippleHeight((x > 0u) ? (x - 1u) : 0u, z, n);
+        const float hR = sampleRippleHeight(min(x + 1u, n - 1u), z, n);
+        const float hD = sampleRippleHeight(x, (z > 0u) ? (z - 1u) : 0u, n);
+        const float hU = sampleRippleHeight(x, min(z + 1u, n - 1u), n);
+        const float fn1 = float(max(n - 1u, 1u));
+        const float inv2dx = fn1 / max(4.0 * pc.tankHalf, 1e-4);
+        const float invDx2 = (fn1 * fn1) / max(4.0 * pc.tankHalf * pc.tankHalf, 1e-5);
+        const float hx = (hR - hL) * inv2dx;
+        const float hz = (hU - hD) * inv2dx;
+        const float lap = (hL + hR + hD + hU - 4.0 * h) * invDx2;
+        const float caustic = evalWaveSlopeCausticFocus(
+            hx, hz, lap, pc.meanLevel + h, max(pc.auxGain, 0.1));
+        pos = vec3(wx, pc.meanLevel + h, wz);
+        const float crest = clamp(h * 25.0, -1.0, 1.0);
+        col = vec4(
+            0.95 + 0.12 * crest + 0.14 * caustic,
+            0.98 + 0.09 * crest + 0.22 * caustic,
+            1.00 + 0.26 * caustic,
+            1.0);
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        // Nonlinear shallow-water SWE over wet/dry bathymetry
+        const vec4 st = readPrimaryFloat4(idx);
+        const bool wet = st.x > 0.003;
+        pos = vec3(wx, wet ? (bedY + st.x) : (bedY - pc.param0), wz);
+        const float speedSq = st.y * st.y + st.z * st.z;
+        const float shoreFoam = wet
+            ? (evalShorelineDepthFoam(st.x, speedSq * 0.15, st.w, 0.14) * 0.42)
+            : 0.0;
+        const float foam = clamp(st.w * 0.85 + shoreFoam, 0.0, 0.90);
+        col = mix(vec4(0.96, 0.99, 1.0, 1.0), vec4(1.52, 1.54, 1.48, 0.18), foam);
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        // D2Q9 Lattice Boltzmann density relief + vorticity schlieren dye
+        const vec4 m = readPrimaryFloat4(idx);
+        const bool solid = (pc.auxKind == 2u) && (readAuxByte(idx) != 0u);
+        const float relief = solid ? 0.0 : clamp((m.x - 1.0) * pc.heightGain, -0.06, 0.06);
+        const float vort = solid ? 0.0 : clamp(m.w * pc.auxGain, -1.0, 1.0);
+        const float a = abs(vort);
+        const vec3 dye = (vort > 0.0) ? vec3(1.28, 0.44, 0.12) : vec3(0.10, 0.46, 1.32);
+        pos = vec3(wx, pc.meanLevel + relief, wz);
+        col = vec4(mix(vec3(0.95, 0.99, 1.0), dye, a), 1.0 - 0.80 * a);
+        return;
+    }
+
+    // Mode 0: generic scalar height field with caustic focus + shoreline foam
+    const float h = readPrimaryFloat(idx) * pc.heightGain;
+    const float hL = readPrimaryFloat(z * n + ((x > 0u) ? (x - 1u) : 0u)) * pc.heightGain;
+    const float hR = readPrimaryFloat(z * n + min(x + 1u, n - 1u)) * pc.heightGain;
+    const float hD = readPrimaryFloat(((z > 0u) ? (z - 1u) : 0u) * n + x) * pc.heightGain;
+    const float hU = readPrimaryFloat(min(z + 1u, n - 1u) * n + x) * pc.heightGain;
+    const float fn1 = float(max(n - 1u, 1u));
+    const float inv2dx = fn1 / max(4.0 * pc.tankHalf, 1e-4);
+    const float invDx2 = (fn1 * fn1) / max(4.0 * pc.tankHalf * pc.tankHalf, 1e-5);
+    const float hx = (hR - hL) * inv2dx;
+    const float hz = (hU - hD) * inv2dx;
+    const float lap = (hL + hR + hD + hU - 4.0 * h) * invDx2;
+    pos = vec3(wx, pc.meanLevel + h, wz);
+    const float waterDepth = max(pos.y - bedY, 0.02);
+    const float caustic = evalWaveSlopeCausticFocus(hx, hz, lap, waterDepth, max(pc.auxGain, 0.25));
+    const float foam = evalShorelineDepthFoam(
+        waterDepth, hx * hx + hz * hz, max(-lap * 0.01, 0.0), max(pc.param0, 0.05)) * pc.param1;
+    const vec4 clearCol = vec4(0.95 + 0.14 * caustic, 0.98 + 0.20 * caustic, 1.0 + 0.24 * caustic, 1.0);
+    col = mix(clearCol, vec4(1.48, 1.54, 1.60, 0.20), clamp(foam, 0.0, 0.90));
+}
+
+// Writes one 96-byte canonical mgfx::vk::Vertex record (24 uint32 words).
+void storeVertex(uint vertexIndex, vec3 pos, vec3 normal, vec2 uv, vec4 color, vec4 tangent) {
+    const uint base = vertexIndex * 24u;
+    vertexWords[base +  0u] = floatBitsToUint(pos.x);
+    vertexWords[base +  1u] = floatBitsToUint(pos.y);
+    vertexWords[base +  2u] = floatBitsToUint(pos.z);
+    vertexWords[base +  3u] = floatBitsToUint(normal.x);
+    vertexWords[base +  4u] = floatBitsToUint(normal.y);
+    vertexWords[base +  5u] = floatBitsToUint(normal.z);
+    vertexWords[base +  6u] = floatBitsToUint(uv.x);
+    vertexWords[base +  7u] = floatBitsToUint(uv.y);
+    vertexWords[base +  8u] = floatBitsToUint(color.x);
+    vertexWords[base +  9u] = floatBitsToUint(color.y);
+    vertexWords[base + 10u] = floatBitsToUint(color.z);
+    vertexWords[base + 11u] = floatBitsToUint(color.w);
+    vertexWords[base + 12u] = floatBitsToUint(tangent.x);
+    vertexWords[base + 13u] = floatBitsToUint(tangent.y);
+    vertexWords[base + 14u] = floatBitsToUint(tangent.z);
+    vertexWords[base + 15u] = floatBitsToUint(tangent.w);
+    vertexWords[base + 16u] = 0u;
+    vertexWords[base + 17u] = 0u;
+    vertexWords[base + 18u] = 0u;
+    vertexWords[base + 19u] = 0u;
+    vertexWords[base + 20u] = floatBitsToUint(0.0);
+    vertexWords[base + 21u] = floatBitsToUint(0.0);
+    vertexWords[base + 22u] = floatBitsToUint(0.0);
+    vertexWords[base + 23u] = floatBitsToUint(0.0);
+}
+
+void writeSkirtPair(uint n, uint side, uint k, vec3 topPos, vec2 uv, vec4 topColor, float bedY) {
+    const vec3 outward[4] = vec3[4](
+        vec3(0.0, 0.0, -1.0),
+        vec3(0.0, 0.0,  1.0),
+        vec3(-1.0, 0.0, 0.0),
+        vec3( 1.0, 0.0, 0.0));
+    const vec3 skirtTangent[4] = vec3[4](
+        vec3( 1.0, 0.0, 0.0),
+        vec3(-1.0, 0.0, 0.0),
+        vec3(0.0, 0.0,  1.0),
+        vec3(0.0, 0.0, -1.0));
+
+    const uint base = n * n + side * 2u * n;
+    const vec3 nrm = outward[side];
+    const vec4 tan4 = vec4(skirtTangent[side], 1.0);
+    storeVertex(base + k, topPos, nrm, uv, topColor, tan4);
+
+    const vec3 botPos = vec3(topPos.x, min(bedY, topPos.y), topPos.z);
+    const vec4 botColor = vec4(
+        mix(topColor.rgb, vec3(0.72, 0.88, 0.96), 0.35),
+        max(topColor.a, 0.85));
+    storeVertex(base + n + k, botPos, nrm, uv, botColor, tan4);
+}
+
+// 8x8 interior + 1-cell clamped perimeter halo (10x10 * 12 B = 1,200 B/workgroup)
+// eliminates 68.75% of redundant global SSBO neighbor evaluations (100 vs 320 per
+// 64-thread workgroup) for central-difference surface normals and tangents.
+shared vec3 sTilePos[10][10];
+
+void main() {
+    const uint n = pc.gridAxis;
+    if (n < 2u) {
+        return;
+    }
+
+    const uint lx = gl_LocalInvocationID.x;
+    const uint lz = gl_LocalInvocationID.y;
+    const uint lid = lz * 8u + lx;
+    const uint baseX = gl_WorkGroupID.x * 8u;
+    const uint baseZ = gl_WorkGroupID.y * 8u;
+    const uint x = gl_GlobalInvocationID.x;
+    const uint z = gl_GlobalInvocationID.y;
+    const bool activeCell = (x < n && z < n);
+
+    vec3 pos = vec3(0.0);
+    vec4 col = vec4(1.0);
+    float bedY = pc.defaultBedY;
+    if (activeCell) {
+        evalSurfacePoint(x, z, n, pos, col, bedY);
+        sTilePos[lz + 1u][lx + 1u] = pos;
+    } else {
+        sTilePos[lz + 1u][lx + 1u] = evalPositionOnly(min(x, n - 1u), min(z, n - 1u), n);
+    }
+
+    if (lid < 36u) {
+        uint htx;
+        uint htz;
+        if (lid < 10u) {
+            htx = lid;
+            htz = 0u;
+        } else if (lid < 20u) {
+            htx = lid - 10u;
+            htz = 9u;
+        } else if (lid < 28u) {
+            htx = 0u;
+            htz = (lid - 20u) + 1u;
+        } else {
+            htx = 9u;
+            htz = (lid - 28u) + 1u;
+        }
+        const uint qx = (baseX + htx > 0u) ? min(baseX + htx - 1u, n - 1u) : 0u;
+        const uint qz = (baseZ + htz > 0u) ? min(baseZ + htz - 1u, n - 1u) : 0u;
+        sTilePos[htz][htx] = evalPositionOnly(qx, qz, n);
+    }
+
+    barrier();
+    if (!activeCell) {
+        return;
+    }
+
+    const vec3 posL = sTilePos[lz + 1u][lx];
+    const vec3 posR = sTilePos[lz + 1u][lx + 2u];
+    const vec3 posD = sTilePos[lz][lx + 1u];
+    const vec3 posU = sTilePos[lz + 2u][lx + 1u];
+
+    const vec3 dx = posR - posL;
+    const vec3 dz = posU - posD;
+    const vec3 normal = safeNormalize(cross(dz, dx), vec3(0.0, 1.0, 0.0));
+    const vec3 tangent = safeNormalize(dx, vec3(1.0, 0.0, 0.0));
+    const vec2 uv = vec2(float(x), float(z)) / float(n - 1u);
+
+    storeVertex(z * n + x, pos, normal, uv, col, vec4(tangent, 1.0));
+
+    // Extrude the 4 volumetric side skirts in-place from boundary threads.
+    // Corner threads lie on two boundaries and write disjoint side slots.
+    if (z == 0u) {
+        writeSkirtPair(n, 0u, x, pos, uv, col, bedY);
+    }
+    if (z == n - 1u) {
+        writeSkirtPair(n, 1u, x, pos, uv, col, bedY);
+    }
+    if (x == 0u) {
+        writeSkirtPair(n, 2u, z, pos, uv, col, bedY);
+    }
+    if (x == n - 1u) {
+        writeSkirtPair(n, 3u, z, pos, uv, col, bedY);
+    }
+}

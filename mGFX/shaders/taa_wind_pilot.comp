@@ -1,0 +1,61 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+// Dedicated opt-in control: all three observations (previous color, depth and
+// expected previous depth) refer to the same nearest previous-frame pixel.
+layout(set = 0, binding = 0) uniform sampler2D inHdr;
+layout(set = 0, binding = 1) uniform sampler2D inMotionDepth;
+layout(set = 0, binding = 2) uniform sampler2D inHistory;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outResolved;
+layout(set = 0, binding = 4) uniform sampler2D inDepth;
+layout(set = 0, binding = 5) uniform sampler2D inHistoryDepth;
+layout(set = 0, binding = 6, r32f) uniform writeonly image2D outDepth;
+layout(push_constant) uniform TemporalControl { uint historyValid; } control;
+
+bool finiteFloat(float x) { return !isnan(x) && !isinf(x); }
+bool validPilotDepthPair(float expected, float observed) {
+    return finiteFloat(expected) && finiteFloat(observed) && expected >= 0.0 && expected < 1.0 &&
+           observed >= 0.0 && observed < 1.0 && abs(observed - expected) <= 0.00001;
+}
+vec3 toYCoCg(vec3 rgb) {
+    return vec3(dot(rgb, vec3(.25, .5, .25)), dot(rgb, vec3(.5, 0, -.5)),
+                dot(rgb, vec3(-.25, .5, -.25)));
+}
+vec3 fromYCoCg(vec3 c) { return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(inHdr, 0);
+    if (any(greaterThanEqual(pixel, size))) return;
+    vec4 current = texelFetch(inHdr, pixel, 0);
+    float currentDepth = texelFetch(inDepth, pixel, 0).r;
+    // Write even on cold start: the accepted history color and its depth are
+    // published as one pair only after the queue accepts this submission.
+    imageStore(outDepth, pixel, vec4(currentDepth, 0, 0, 0));
+    vec4 motion = texelFetch(inMotionDepth, pixel, 0);
+    vec2 previousUV = (vec2(pixel) + 0.5) / vec2(size) - motion.xy;
+    bool inside = all(greaterThanEqual(previousUV, vec2(0))) && all(lessThan(previousUV, vec2(1)));
+    bool valid = control.historyValid != 0u && motion.w > 0.5 && inside &&
+        finiteFloat(motion.x) && finiteFloat(motion.y) && finiteFloat(motion.z) &&
+        finiteFloat(currentDepth) && currentDepth >= 0.0 && currentDepth < 1.0 &&
+        motion.z >= 0.0 && motion.z < 1.0;
+    if (!valid) { imageStore(outResolved, pixel, current); return; }
+
+    ivec2 previousPixel = ivec2(previousUV * vec2(size));
+    float priorDepth = texelFetch(inHistoryDepth, previousPixel, 0).r;
+    // Conservative device-depth comparison; foreground, background, and large
+    // depth mismatch use current color. Close overlapping layers remain an
+    // approximation and require visual qualification before product adoption.
+    if (!validPilotDepthPair(motion.z, priorDepth)) {
+        imageStore(outResolved, pixel, current); return;
+    }
+    vec3 lo = vec3(1e30), hi = vec3(-1e30);
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), size - 1);
+        vec3 color = toYCoCg(texelFetch(inHdr, q, 0).rgb);
+        lo = min(lo, color); hi = max(hi, color);
+    }
+    vec4 previous = texelFetch(inHistory, previousPixel, 0);
+    previous.rgb = fromYCoCg(clamp(toYCoCg(previous.rgb), lo, hi));
+    imageStore(outResolved, pixel, mix(current, previous, 0.9));
+}

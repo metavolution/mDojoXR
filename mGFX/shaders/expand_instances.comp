@@ -1,0 +1,327 @@
+#version 460
+
+#extension GL_GOOGLE_include_directive : require
+#include "lib/kinetic_frame.glsl"
+
+layout(local_size_x = 256) in;
+
+#define EPI_SCULPT_PI 3.14159265359
+
+struct SculptureSampleGpu {
+    vec4 positionRadius;
+    vec4 colorTint; // x=mat_coord, y=orbit_energy, z=magnitude, w=u
+    vec4 normalVector; // w=final_seed_weight
+    vec4 velocity; // w=surge
+    uint materialRole;
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
+};
+
+struct InstanceData {
+    // 112 bytes: exactly matches mgfx::vk::InstanceData (mat4 + 3 vec4).
+    // The host derives its output-buffer capacity from that C++ record size.
+    mat4 model;
+    vec4 baseColorTint;
+    vec4 pbrOverride;
+    vec4 velocity;
+};
+
+layout(std140, set = 0, binding = 0) readonly buffer InputBuffer {
+    uvec4 frame_data[2]; // 32 bytes
+    uint activeInstanceCount;
+    uint reserved0; // colorEffect
+    uint reserved1; // stageMask
+    uint reserved2;
+    SculptureSampleGpu samples[];
+};
+
+layout(std140, set = 0, binding = 1) writeonly buffer OutputBuffer {
+    InstanceData instances[];
+};
+
+layout(push_constant) uniform PushConstants {
+    mat4 groupModel;
+    uint activeCount;
+    uint colorEffect;
+    uint stageMask;
+    float time;
+    float chromaBreath;
+    float lumaDrift;
+    float paletteBlend;
+    float hueRotation;
+    vec4 audioSpectrum;
+    float temporalFeedbackBlend;
+    uint temporalReset;
+} pc;
+
+
+
+// Educational Annotation: Perceptual OKLCH Color Harmonizer & Phenomenology Engine
+#ifndef EPI_COLOR_CLH
+#define EPI_COLOR_CLH
+
+vec3 epi_oklch_to_rgb(float L, float C, float h_degrees) {
+    float h = h_degrees * EPI_SCULPT_PI / 180.0f;
+    float a = C * cos(h); float b = C * sin(h);
+    float l_ = L + 0.3963377774f * a + 0.2158037573f * b;
+    float m_ = L - 0.1055613458f * a - 0.0638541728f * b;
+    float s_ = L - 0.0894841775f * a - 1.2914855480f * b;
+    l_ = l_*l_*l_; m_ = m_*m_*m_; s_ = s_*s_*s_;
+    vec3 rgb;
+    rgb.x =  4.0767416621f * l_ - 3.3077115913f * m_ + 0.2309699292f * s_;
+    rgb.y = -1.2684380046f * l_ + 2.6097574011f * m_ - 0.3413193965f * s_;
+    rgb.z = -0.0041960863f * l_ - 0.7034186147f * m_ + 1.7076147010f * s_;
+    float mv = max(rgb.x, max(rgb.y, rgb.z));
+    if (mv > 1.0f) rgb /= mv;
+    return clamp(rgb, 0.0f, 1.0f);
+}
+
+vec3 epi_palette_evaluate(uint colorEffect, float materialCoord, float orbit_energy, float magnitude, float time, float chromaBreath, float lumaDrift, float hueRotation) {
+    // Autonomous Palette Agent injects base hue (hueRotation) in degrees [0, 360]
+    float h = 0.0f, c = 0.15f, l = 0.70f;
+    float u = clamp(materialCoord, 0.0f, 1.0f);
+    
+    // Dynamic Chroma Breath (pulsating saturation) and Luma Drift (luminance wave)
+    float breath = 1.0f + chromaBreath * sin(time * 3.14159f * 1.5f + u * 6.28318f);
+    float driftLuma = lumaDrift * 0.15f * cos(time * 2.0f + u * 3.14159f);
+
+    switch (colorEffect) {
+        case 1: { // DistanceHSV / Deep Orbit
+            h = mod(u * 360.0f + magnitude * 80.0f + time * 15.0f, 360.0f);
+            c = 0.22f;
+            l = 0.65f + 0.15f * sin(orbit_energy * 3.14159f);
+            break;
+        }
+        case 2: { // ChannelSwap / Complementary OKLCH
+            float baseH = mod(time * 25.0f + u * 180.0f, 360.0f);
+            h = (u > 0.5f) ? mod(baseH + 180.0f, 360.0f) : baseH;
+            c = 0.18f;
+            l = 0.72f;
+            break;
+        }
+        case 3: { // Glitch / Chromatic Dispersion
+            h = mod(u * 720.0f + orbit_energy * 120.0f + time * 45.0f, 360.0f);
+            c = 0.25f + 0.1f * sin(time * 20.0f);
+            l = (sin(u * 50.0f + time * 30.0f) > 0.5f) ? 0.90f : 0.40f;
+            break;
+        }
+        case 4: { // Thermal Hologram / Blackbody Infrared to UV
+            h = mix(15.0f, 290.0f, u);
+            c = mix(0.24f, 0.14f, u);
+            l = mix(0.35f, 0.92f, u);
+            break;
+        }
+        case 5: { // Vaporwave / Cyberpunk Cyan-Magenta-Violet
+            h = (u < 0.5f) ? mix(190.0f, 320.0f, u * 2.0f) : mix(320.0f, 270.0f, (u - 0.5f) * 2.0f);
+            c = 0.20f;
+            l = 0.75f;
+            break;
+        }
+        case 6: { // Golden Ratio / Golden Angle Spiral (phi = 137.5077 deg)
+            h = mod(u * 137.507764f * 8.0f + time * 20.0f, 360.0f);
+            c = 0.16f;
+            l = 0.70f + 0.12f * sin(u * 6.28318f);
+            break;
+        }
+        case 7: { // Hopf Fibration / Helical Iridescence
+            h = mod(u * 360.0f + time * 30.0f, 360.0f);
+            c = 0.22f;
+            l = 0.68f + 0.18f * cos(u * 12.56637f);
+            break;
+        }
+        case 8: { // Quaternion Curvature / Hypercomplex Flow
+            h = mod(u * 360.0f + orbit_energy * 90.0f + magnitude * 45.0f + time * 20.0f, 360.0f);
+            c = 0.25f;
+            l = 0.72f + 0.15f * sin(orbit_energy * 6.28318f);
+            break;
+        }
+        case 9: { // Thin-Film Optical Wave Iridescence / Multi-Beam Interference
+            float opdPhase = u * 4.0f + orbit_energy * 2.0f + time * 0.15f;
+            h = mod(opdPhase * 180.0f + 120.0f, 360.0f);
+            c = 0.28f + 0.08f * sin(opdPhase * 6.28318f);
+            l = 0.70f + 0.15f * cos(opdPhase * 6.28318f);
+            break;
+        }
+        case 10: { // Chromatic Dispersion / Physical Cauchy Wavelength Refraction
+            float dispPhase = u * 540.0f + orbit_energy * 180.0f + magnitude * 90.0f + time * 25.0f;
+            h = mod(dispPhase, 360.0f);
+            c = 0.32f + 0.06f * sin(orbit_energy * 6.28318f);
+            l = 0.72f + 0.18f * cos(dispPhase * 0.017453f);
+            break;
+        }
+        case 11: { // Phenomenological Palette / Quasi-Periodic Spatial Waves
+            float wave1 = 0.6f * sin(6.28318f * (0.18f * u + 0.013f * time));
+            float wave2 = 0.4f * sin(6.28318f * (0.31f * u + 0.008f * time + 1.7f));
+            float hue_x = 0.20f * u * 360.0f + wave1 * 40.0f + wave2 * 30.0f;
+            float hue_dyn = orbit_energy * 60.0f; 
+            // Integrate Autonomous Palette Agent's hue (mapped into chromaBreath here as hue parameter for case 11)
+            h = mod(hue_x + hue_dyn + time * 10.0f + hueRotation * 360.0f, 360.0f);
+            float sat_breath = 0.85f + 0.25f * sin(time * 0.12f * 6.28318f);
+            c = 0.22f * sat_breath * (0.9f + 0.2f * u);
+            l = 0.70f + 0.1f * cos(time * 0.05f * 6.28318f);
+            break;
+        }
+        case 12: { // Op-Art Isoluminance / Moiré Vibration
+            l = 0.70f;
+            c = 0.25f;
+            
+            float grid1 = sin(u * 150.0f) * cos(magnitude * 150.0f);
+            float grid2 = sin((u + 0.01f) * 148.0f) * cos((magnitude + orbit_energy * 0.05f) * 148.0f);
+            float moire = grid1 + grid2;
+            
+            float hueBase = mod(time * 15.0f, 360.0f);
+            h = (moire > 0.0f) ? hueBase : mod(hueBase + 180.0f, 360.0f);
+            break;
+        }
+        case 15: { // Bioluminescence / Ocean Glow
+            float wave = sin(orbit_energy * 5.0f - time * 2.0f);
+            float pulse = 0.5f + 0.5f * sin(time * 4.0f + u * 10.0f);
+            h = mix(190.0f, 150.0f, pulse); // cyan to neon green
+            c = 0.15f + 0.1f * wave;
+            l = 0.60f + 0.35f * pow(pulse, 3.0f); // bright glowing core
+            break;
+        }
+        case 0:
+        default: { // Standard HSV / Smooth OKLCH
+            float t = smoothstep(0.0f, 1.0f, u);
+            if (t < 0.5f) {
+                float f = t * 2.0f;
+                h = mix(45.0f, 320.0f, f);
+                c = mix(0.12f, 0.18f, f);
+                l = mix(0.75f, 0.65f, f);
+            } else {
+                float f = (t - 0.5f) * 2.0f;
+                h = mix(320.0f, 220.0f, f);
+                c = mix(0.18f, 0.14f, f);
+                l = mix(0.65f, 0.70f, f);
+            }
+            h = mod(h + orbit_energy * 45.0f + time * 12.0f + hueRotation * 360.0f, 360.0f);
+            break;
+        }
+    }
+
+    if (h < 0.0f) h += 360.0f;
+    c = clamp(c * breath + orbit_energy * 0.06f, 0.0f, 0.38f);
+    l = clamp(l + driftLuma, 0.05f, 0.98f);
+    return epi_oklch_to_rgb(l, c, h);
+}
+
+vec3 epi_palette_morph(float u, float time, float orbit_energy, float magnitude, float extra_hue_shift) {
+    return epi_palette_evaluate(0, u, orbit_energy, magnitude, time, 0.0f, 0.0f, 0.0f);
+}
+
+#endif
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.activeCount) return;
+
+    vec4 pr = samples[index].positionRadius;
+    float r = pr.w;
+
+    if (any(isnan(pr)) || any(isinf(pr)) || r <= 1.0e-6) {
+        instances[index].model = mat4(0.0);
+        instances[index].baseColorTint = vec4(0.0);
+        instances[index].pbrOverride = vec4(-1.0, -1.0, 0.0, 0.0);
+        instances[index].velocity = vec4(0.0);
+        return;
+    }
+
+    vec3 N = samples[index].normalVector.xyz;
+    if (any(isnan(N)) || any(isinf(N)) || length(N) < 0.1) {
+        N = vec3(0.0, 1.0, 0.0);
+    }
+    N = normalize(N);
+    
+    vec3 up = N;
+    
+    vec4 rawVel = samples[index].velocity;
+    if (any(isnan(rawVel)) || any(isinf(rawVel))) {
+        rawVel = vec4(0.0);
+    }
+    vec3 vel = rawVel.xyz;
+    float velLen = length(vel);
+    float stretchY = r;
+    float stretchX = r;
+    float stretchZ = r;
+    
+    // AUDIO REACTIVE GEOMETRY (Bass/Mid pushes instances outwards along normals)
+    float audioBass = pc.audioSpectrum.x;
+    float audioMid = pc.audioSpectrum.y;
+    pr.xyz += N * (audioBass * r * 2.0 + audioMid * r);
+    
+    if ((pc.stageMask & 32768U) != 0U) {
+        // Voxel SDF mode: Squash the proxy into a flat disk pointing along the SDF normal
+        stretchY = r * 0.05 + audioBass * 0.05; 
+        stretchX = r * 1.7 + audioMid * 0.5;
+        stretchZ = stretchX;
+    } else if (velLen > 0.002) {
+        up = vel / velLen;
+        stretchY = r + velLen * 18.0 + audioBass * 2.0; 
+        stretchX = max(r * 0.15, r / (1.0 + velLen * 12.0)) + audioMid * 0.1;
+        stretchZ = stretchX;
+    }
+    
+    // Audio affects size globally
+    stretchX *= (1.0 + pc.audioSpectrum.z * 0.5);
+    stretchY *= (1.0 + pc.audioSpectrum.x * 0.8);
+    stretchZ *= (1.0 + pc.audioSpectrum.z * 0.5);
+
+    
+    vec3 right, fwd;
+    kineticInstanceBasis(up, right, fwd);
+
+    mat4 localTransform = mat4(
+        vec4(right * stretchX, 0.0),
+        vec4(up * stretchY, 0.0),
+        vec4(fwd * stretchZ, 0.0),
+        vec4(pr.xyz, 1.0)
+    );
+
+    instances[index].model = pc.groupModel * localTransform;
+    
+    // LATENT TO RGB MAPPING NOW PRE-COMPUTED IN GENERATOR KERNEL
+    
+    uint evalStage = (pc.stageMask & 3840u) >> 8u;
+    vec3 rgb;
+    if (evalStage > 0u || pc.colorEffect == 14u) {
+        // Diagnostic or KineticVelocity passes raw RGB directly
+        rgb = samples[index].colorTint.xyz;
+    } else {
+        float material_coordinate = samples[index].colorTint.x;
+        float orbit_energy = samples[index].colorTint.y;
+        float magnitude = samples[index].colorTint.z;
+        float u = samples[index].colorTint.w;
+        
+        rgb = epi_palette_evaluate(
+            pc.colorEffect,
+            material_coordinate,
+            orbit_energy,
+            magnitude,
+            pc.time,
+            pc.chromaBreath,
+            pc.lumaDrift,
+            pc.hueRotation
+        );
+    }
+
+    float surge = rawVel.w;
+    
+    uint role = samples[index].materialRole;
+    
+    if (surge > 0.0 || role == 2u) {
+        // High-velocity or explicit kinetic role receives emissive/surge PBR
+        instances[index].pbrOverride = vec4(0.1, 0.1, -1.0, -1.0);
+        rgb = mix(rgb, vec3(1.0, 0.9, 0.8), 0.5); // Add emissive warmth
+    } else if (role == 3u) {
+        // Explicit dark/matte role
+        instances[index].pbrOverride = vec4(0.8, 0.2, 0.0, 0.0);
+    } else {
+        instances[index].pbrOverride = vec4(-1.0, -1.0, 0.0, 0.0);
+    }
+    
+    instances[index].baseColorTint = vec4(rgb, 1.0);
+    
+    instances[index].velocity = rawVel;
+}

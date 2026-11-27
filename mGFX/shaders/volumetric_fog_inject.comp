@@ -1,0 +1,294 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lib/fog_medium.glsl"
+#include "lib/cluster_light_contract.glsl"
+#include "lib/cluster_depth.glsl"
+#include "lib/shadow_atlas_footprint.glsl"
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+// ─────────────────────────────────────────────────────────────────────────
+// Clustered volumetric-fog INJECTION pass (Phase 3.7+).
+//
+// De-stubbed: reads the REAL renderer set-0 (`viewSet`) instead of the old
+// mocked uniform blocks. The pass is created with an explicit set-0 layout
+// (`viewLayout`, see VolumetricFogPass::initialize), so every binding below
+// must match the renderer's actual descriptor TYPES — a `uniform` where the
+// renderer bound a `std430` storage buffer is a descriptor-type mismatch,
+// which is exactly why this feature used to be gated off.
+//
+// Bindings mirror shaders/mesh.frag / pbr::RenderSchema:
+//   set 0, binding 1  → LightsBlock      (std430 SSBO, GPULight[])
+//   set 0, binding 2  → ViewBlock        (std140 UBO, full renderer layout)
+//   set 0, binding 7  → shadowAtlas      (sampler2DShadow, 2×2 multi-light tiles)
+//   set 0, binding 9  → ClusterGrid      (std430 SSBO, {offset,count}[])
+//   set 0, binding 10 → ClusterIndices   (std430 SSBO, header + index[])
+//   set 1, binding 0  → outInject        (rgba16f image3D: rgb=σ·L, a=σ)
+//
+// Output contract consumed by volumetric_fog_accum.comp:
+//   rgb = in-scattered radiance × density (per unit length)
+//   a   = extinction coefficient σ        (per unit length)
+// ─────────────────────────────────────────────────────────────────────────
+
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image3D outInject;
+
+// Real per-light layout — identical to mesh.frag's GPULight (6×vec4 stride).
+struct GPULight {
+    vec4 positionKind;      // xyz=pos|dir, w=kind (-1 None,0 Dir,1 Pt,2 Spot,…)
+    vec4 colorRadiance;     // rgb=color * radiance, w=falloff exponent
+    vec4 spotParams;        // xyz=spotDir, w=cos(innerCone)
+    vec4 auxiliary;         // x=cos(outerCone), y=range, z=falloffExp, w=areaWidth
+    vec4 areaRight;         // xyz=area right, w=areaHeight
+    vec4 areaUp;            // xyz=area up,    w=atlas tile index (<0 = none)
+};
+layout(std430, set = 0, binding = 1) readonly buffer LightsBlock {
+    uint     activeCount;
+    uint     _pad0;
+    uint     _pad1;
+    uint     _pad2;
+    GPULight lights[];
+} lightsData;
+
+// Full renderer ViewBlock — must match mesh.frag byte-for-byte (std140) so
+// projection, volumetric and temporal fields land at their canonical offsets.
+layout(set = 0, binding = 2, std140) uniform ViewBlock {
+    mat4 viewProjection;
+    mat4 lightSpaceMatrices[3];   // PSSM cascades 0..2
+    mat4 shadowLightMatrices[4];  // multi-light atlas
+    vec4 cascadeSplits;
+    vec4 eyePosWorld;
+    vec4 shadowAtlasParams;
+    mat4 invViewProjection;
+    vec4 volParams;               // x=strength, y=heightFalloff, z=distDensity, w=baseHeight
+    vec4 volTint;                 // rgb=fog colour, w=noiseAmplitude
+    vec4 sunDirParam;             // xyz=to-sun, w=Henyey-Greenstein g
+    vec4 sunColorScatter;         // rgb=sun colour×radiance, w=in-scatter strength
+    vec4 weatherParams;
+    vec4 windParams;
+    mat4 prevViewProjection;
+    vec4 jitterParams;
+} view;
+
+layout(set = 0, binding = 7) uniform sampler2DShadow shadowAtlas;
+
+struct Cluster { uint offset; uint count; };
+layout(std430, set = 0, binding = 9) readonly buffer ClusterGrid {
+    Cluster clusters[];
+} clusterGrid;
+
+// The producer publishes its counter and exact depth coefficients before the list.
+layout(std430, set = 0, binding = 10) readonly buffer ClusterIndices {
+    uint globalIndexCount;
+    float depthScale;
+    float depthBias;
+    uint indices[];
+} clusterIndices;
+
+const float EPS = 1e-4;
+
+// Froxel grid — exponential depth over the near fog band.
+const ivec3 GRID_SIZE = ivec3(160, 90, 64);
+const float Z_NEAR    = 0.1;
+const float Z_FAR     = 100.0;
+
+// Clustered light grid — must match light_cull.comp / mesh.frag exactly so a
+// froxel gathers the SAME lights the surface shading uses at that depth.
+const ivec3 CLUSTER_SIZE  = ivec3(16, 9, 24);
+// The producer uses these view clips. Fog integrates a fixed wider band, so
+// samples outside this domain must use the full light span.
+layout(push_constant) uniform FogClusterDomain {
+    float zNear;
+    float zFar;
+} clusterDomain;
+
+// Froxel fog tunables (this pass owns them; height is modulated by volParams).
+// Kept deliberately subtle: strong per-light in-scatter reads as noisy glowing
+// halos around every clustered light and washes the scene out. Authored density
+// controls extinction; FOG_SCATTER_STRENGTH scales light in-scatter into the
+// medium; the final in-scatter is clamped so a bright nearby emitter can't spike
+// a froxel into a flickering hotspot. Density is authored in view.volParams.z,
+// matching the analytical fog control (whose default is 0.02).
+const float DENSITY              = 0.02;
+const float FOG_SCATTER_STRENGTH = 0.22;
+const float FOG_SCATTER_CLAMP    = 2.0;
+const vec3  SCATTER_COLOR        = vec3(0.5, 0.6, 0.7);
+
+// Same authored phase shape as analytical fog. This per-length lighting
+// model keeps its existing 1/(4*pi) normalization and artistic gain/clamp.
+// GLSL uses the truncated literal 3.14159 (NOT full pi) — the CPU parity mirror pins this.
+float phaseFunctionMie(float cosAngle, float g) {
+    return henyeyGreenstein(cosAngle, g) / (4.0 * 3.14159);
+}
+
+float phaseFunctionMie(float cosAngle) {
+    return phaseFunctionMie(cosAngle, 0.5);
+}
+
+vec3 unprojectNDC(vec2 ndcXY, float ndcZ) {
+    vec4 wp = view.invViewProjection * vec4(ndcXY, ndcZ, 1.0);
+    return wp.xyz / wp.w;
+}
+
+// Reconstruct the froxel centre in world space. The renderer's ViewBlock has
+// no standalone projection matrix, so we cast a camera ray through the froxel
+// (via invViewProjection) and place it at the froxel's view-space linear depth.
+// Hoists the uniform camera-forward unprojection (`invVP[2] + invVP[3]`),
+// evaluates the froxel's far-plane clip point via two column MADs instead of a
+// full mat4*vec4 multiply, and outputs the normalized `viewDirOut` directly so
+// `main()` does not repeat `normalize(worldPos - eye)` across 921,600 froxels.
+vec3 reconstructWorldPos(ivec3 coord, out vec2 uvOut, out float viewDepthOut, out vec3 viewDirOut) {
+    vec2 uv = (vec2(coord.xy) + 0.5) / vec2(GRID_SIZE.xy);
+    uvOut = uv;
+    vec2 ndcXY = uv * 2.0 - 1.0;
+
+    float zSlice = (float(coord.z) + 0.5) / float(GRID_SIZE.z);
+    float linZ = Z_NEAR * pow(Z_FAR / Z_NEAR, zSlice);
+    viewDepthOut = linZ;
+
+    vec3 eye = view.eyePosWorld.xyz;
+    vec4 centerFarClip = view.invViewProjection[2] + view.invViewProjection[3];
+    vec3 fwd = normalize(centerFarClip.xyz / max(abs(centerFarClip.w), EPS) - eye);
+
+    vec4 rayFarClip = centerFarClip
+                    + view.invViewProjection[0] * ndcXY.x
+                    + view.invViewProjection[1] * ndcXY.y;
+    vec3 rayDir = normalize(rayFarClip.xyz / max(abs(rayFarClip.w), EPS) - eye);
+    viewDirOut = rayDir;
+
+    float cosT  = max(dot(rayDir, fwd), 1e-3);
+    return eye + rayDir * (linZ / cosT);
+}
+
+// Map a froxel to its clustered-light cell using the SAME log-depth slicing
+// light_cull.comp used to build the current view grid, so the light
+// list actually corresponds to this froxel's depth.
+uint froxelClusterIndex(vec2 uv, float viewDepth, vec2 depthMapping) {
+    uint gx = clamp(uint(uv.x * float(CLUSTER_SIZE.x)), 0u, uint(CLUSTER_SIZE.x - 1));
+    uint gy = clamp(uint(uv.y * float(CLUSTER_SIZE.y)), 0u, uint(CLUSTER_SIZE.y - 1));
+    uint gz = clusterDepthSlice(viewDepth, depthMapping);
+    return gx + gy * uint(CLUSTER_SIZE.x) + gz * uint(CLUSTER_SIZE.x * CLUSTER_SIZE.y);
+}
+
+// 1-tap hardware 2x2 bilinear depth-compare shadow from the multi-light atlas —
+// mirrors mesh.frag's sampleShadowAtlasTile geometry via shadowAtlasTileFootprint.
+// Hardware sampler2DShadow compare equivalent of texture(shadowAtlas, footprint.uv).r
+float sampleFogAtlasShadow(vec3 worldPos, int tile) {
+    if (tile < 0 || tile > 3) return 1.0;
+    vec4 lp = view.shadowLightMatrices[tile] * vec4(worldPos, 1.0);
+    if (!(lp.w > EPS)) return 1.0;
+    vec3 ndc = lp.xyz / max(lp.w, EPS);
+    vec2 tileUV = ndc.xy * 0.5 + 0.5;
+    if (tileUV.x < 0.0 || tileUV.x > 1.0 ||
+        tileUV.y < 0.0 || tileUV.y > 1.0 ||
+        ndc.z < 0.0 || ndc.z > 1.0) {
+        return 1.0;
+    }
+    ShadowAtlasTileFootprint footprint = shadowAtlasTileFootprint(
+        textureSize(shadowAtlas, 0), uint(tile), tileUV);
+    if (!footprint.valid) return 1.0;
+    const float bias  = 0.002;
+    return textureLod(shadowAtlas, vec3(footprint.uv, ndc.z - bias), 0.0);
+}
+
+void main() {
+    ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+    if (coord.x >= GRID_SIZE.x || coord.y >= GRID_SIZE.y || coord.z >= GRID_SIZE.z) return;
+
+    vec2  uv;
+    float viewDepth;
+    vec3  viewDir;
+    vec3  worldPos = reconstructWorldPos(coord, uv, viewDepth, viewDir);
+
+    vec3 scatteredLight = vec3(0.0);
+    float scatterStrength = clamp(view.sunColorScatter.w, 0.0, 1.0);
+    // Match FogObservationPlan::needsLightScattering: an ambient/extinction-
+    // only column reads no cluster, light or shadow atlas resources.
+    if (scatterStrength > 0.0) {
+        uint lightSpan = min(lightsData.activeCount, min(uint(lightsData.lights.length()), 4096u));
+        vec2 depthMapping = vec2(clusterIndices.depthScale, clusterIndices.depthBias);
+        bool directLightLoop = !clusterDepthMappingValid(depthMapping) ||
+            isnan(viewDepth) || isinf(viewDepth) || viewDepth <= 0.0 ||
+            viewDepth < clusterDomain.zNear || viewDepth > clusterDomain.zFar;
+        uint offset = 0u;
+        uint count = 0u;
+        if (!directLightLoop) {
+            uint clusterIdx = froxelClusterIndex(uv, viewDepth, depthMapping);
+            directLightLoop = clusterIdx >= uint(clusterGrid.clusters.length());
+            if (!directLightLoop) {
+                offset = clusterGrid.clusters[clusterIdx].offset;
+                count = clusterGrid.clusters[clusterIdx].count;
+                uint indexLength = uint(clusterIndices.indices.length());
+                directLightLoop = clusterRequiresDirectLightSpan(count) ||
+                    offset > indexLength || count > indexLength - offset;
+            }
+        }
+        if (directLightLoop) count = lightSpan;
+
+        for (uint k = 0u; k < count; ++k) {
+            uint i = directLightLoop ? k : clusterIndices.indices[offset + k];
+            if (i >= lightSpan) continue;
+            GPULight lt = lightsData.lights[i];
+            int kind = int(lt.positionKind.w);
+            if (kind < 0) continue;
+
+            vec3  L;
+            float attenuation = 1.0;
+            if (kind == 0) {
+                // Directional — positionKind.xyz is the (CPU-inverted) to-light dir.
+                L = normalize(lt.positionKind.xyz);
+            } else {
+                // Point / spot — positionKind.xyz is a world position.
+                vec3 toLight = lt.positionKind.xyz - worldPos;
+                float dist   = length(toLight);
+                L = toLight / max(dist, EPS);
+                float falloff = pow(max(dist, EPS), max(lt.auxiliary.z, EPS));
+                attenuation /= (1.0 + falloff);
+                if (lt.auxiliary.y > 0.0) {
+                    float r = lt.auxiliary.y;
+                    attenuation *= 1.0 - smoothstep(r * 0.8, r, dist);
+                }
+                if (kind == 2) {
+                    float cosAngle = dot(-L, normalize(lt.spotParams.xyz));
+                    attenuation   *= smoothstep(lt.auxiliary.x, lt.spotParams.w, cosAngle);
+                }
+            }
+            if (attenuation <= 0.0) continue;
+
+            // Real shadows: any light that claimed an atlas tile occludes the froxel.
+            float shadow = 1.0;
+            float atlasIdxF = lt.areaUp.w;
+            if (atlasIdxF >= 0.0) {
+                shadow = sampleFogAtlasShadow(worldPos, int(atlasIdxF));
+                if (shadow <= 0.0) continue;
+            }
+
+            vec3  radiance = lt.colorRadiance.rgb * attenuation * shadow;
+            float phase    = phaseFunctionMie(dot(viewDir, L), view.sunDirParam.w);
+            scatteredLight += radiance * phase * SCATTER_COLOR * FOG_SCATTER_STRENGTH * scatterStrength;
+        }
+    }
+
+    // Clamp the per-light in-scatter before adding the ambient floor: keeps a
+    // bright nearby light from blowing a froxel into a flickering hotspot.
+    scatteredLight = min(scatteredLight, vec3(FOG_SCATTER_CLAMP));
+
+    // Base ambient scatter (uses fog tint so the froxel band matches post fog).
+    scatteredLight += view.volTint.rgb * SCATTER_COLOR * 0.02;
+
+    // Height-modulated density: denser toward `baseHeight`, thinning upward by
+    // `heightFalloff` when the renderer supplies them (volParams.y > 0).
+    // Storage is RGBA16F: bound both sigma and emissivity before conversion so
+    // a finite but extreme authored density cannot publish infinities.
+    float density = clamp(view.volParams.z, 0.0, 65504.0);
+    if (view.volParams.y > 0.0) {
+        float h = max(worldPos.y - view.volParams.w, 0.0);
+        density *= exp(-h * view.volParams.y);
+    }
+
+    // Sample the same stationary world-space medium as analytical fog, at
+    // this cell's center. Bound after modulation for the RGBA16F contract.
+    density = min(density * fogDensityScale(worldPos, view.volTint.w), 65504.0);
+
+    // rgb = σ·L (in-scatter), a = σ (extinction) — integrated by the accum pass.
+    vec3 emissivity = clamp(scatteredLight * density, vec3(0.0), vec3(65504.0));
+    imageStore(outInject, coord, vec4(emissivity, density));
+}

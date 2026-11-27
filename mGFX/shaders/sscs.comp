@@ -1,0 +1,121 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// ============================================================================
+// [EDUCATIONAL: Screen-Space Contact Shadows (SSCS) Raymarching]
+// ----------------------------------------------------------------------------
+// Mathematical & Geometric Model:
+//   Shadow maps (PSSM cascades + 2x2 atlas) have finite texel resolution and
+//   require depth bias to prevent surface acne, which can cause fine geometric
+//   crevices and contact points to appear detached ("peter-panning").
+//   Screen-Space Contact Shadows close this gap over short world distances:
+//     1. Unproject pixel (uv, depth) to world space:
+//          P_world = (invViewProjection * vec4(uv * 2 - 1, depth, 1)).xyz / w
+//     2. Resolve the primary directional light vector L_world from the active
+//        `LightsBlock` SSBO (or fallback to `view.sunDirParam.xyz`).
+//     3. March N short steps along P(t) = P_world + t * L_world, projecting
+//        each sample back to clip/NDC space via `viewProjection`:
+//          dz = sampleNdc.z - texture(inDepth, sampleUv).r
+//        If 0 < dz < THICKNESS, the ray passed behind an occluding front
+//        surface within the contact thickness shell, casting a contact shadow.
+// ============================================================================
+
+layout(set = 1, binding = 0) uniform sampler2D inDepth;
+layout(set = 1, binding = 1, r8) uniform writeonly image2D outMask;
+
+struct GPULight {
+    vec4 positionKind;      // xyz=pos|dir, w=kind (-1 None, 0 Dir, 1 Pt, 2 Spot)
+    vec4 colorRadiance;     // rgb=color, a=radiance
+    vec4 spotParams;        // xyz=spotDir, w=cos(innerCone)
+    vec4 auxiliary;         // x=cos(outerCone), y=range, z=falloffExp, w=areaWidth
+    vec4 areaRight;         // xyz=area right, w=areaHeight
+    vec4 areaUp;            // xyz=area up,    w=atlas tile index (<0 = none)
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer LightsBlock {
+    uint     activeCount;
+    uint     _pad0;
+    uint     _pad1;
+    uint     _pad2;
+    GPULight lights[];
+} lightsData;
+
+layout(set = 0, binding = 2, std140) uniform ViewBlock {
+    mat4 viewProjection;
+    mat4 lightSpaceMatrices[3];
+    mat4 shadowLightMatrices[4];
+    vec4 cascadeSplits;
+    vec4 eyePosWorld;
+    vec4 shadowAtlasParams;
+    mat4 invViewProjection;
+    vec4 volParams;
+    vec4 volTint;
+    vec4 sunDirParam;
+    vec4 sunColorScatter;
+    vec4 weatherParams;
+    vec4 windParams;
+    mat4 prevViewProjection;
+    vec4 jitterParams;
+} view;
+
+const int   MAX_STEPS = 16;
+const float STEP_SIZE = 0.015;  // World-space step size (m)
+const float THICKNESS = 0.004;  // NDC depth thickness threshold
+
+vec3 resolvePrimaryLightDir() {
+    if (lightsData.activeCount > 0u) {
+        GPULight lt = lightsData.lights[0];
+        if (int(lt.positionKind.w) == 0 && dot(lt.positionKind.xyz, lt.positionKind.xyz) > 1e-6) {
+            return normalize(lt.positionKind.xyz);
+        }
+    }
+    if (dot(view.sunDirParam.xyz, view.sunDirParam.xyz) > 1e-6) {
+        return normalize(view.sunDirParam.xyz);
+    }
+    return normalize(vec3(0.5, 1.0, 0.2));
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outMask);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+    float depth = texture(inDepth, uv).r;
+    if (depth >= 0.9999) {
+        imageStore(outMask, coord, vec4(1.0));
+        return;
+    }
+
+    // Reconstruct world-space position from NDC + depth
+    vec4 ndc = vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec4 worldH = view.invViewProjection * ndc;
+    vec3 rayPos = worldH.xyz / max(worldH.w, 1e-6);
+
+    vec3 rayStep = resolvePrimaryLightDir() * STEP_SIZE;
+    vec4 sampleClip = view.viewProjection * vec4(rayPos, 1.0);
+    vec4 clipStep   = view.viewProjection * vec4(rayStep, 0.0);
+    float shadow = 1.0;
+
+    for (int i = 0; i < MAX_STEPS; ++i) {
+        sampleClip += clipStep;
+        if (sampleClip.w <= 0.0) break;
+        vec3 sampleNdc = sampleClip.xyz / sampleClip.w;
+        vec2 sampleUv = sampleNdc.xy * 0.5 + 0.5;
+
+        if (sampleUv.x < 0.0 || sampleUv.x > 1.0 ||
+            sampleUv.y < 0.0 || sampleUv.y > 1.0 ||
+            sampleNdc.z < 0.0 || sampleNdc.z > 1.0) {
+            break;
+        }
+
+        float sampleDepth = texture(inDepth, sampleUv).r;
+        float dz = sampleNdc.z - sampleDepth;
+        if (dz > 0.0 && dz < THICKNESS) {
+            shadow = 0.0;
+            break;
+        }
+    }
+
+    imageStore(outMask, coord, vec4(shadow));
+}

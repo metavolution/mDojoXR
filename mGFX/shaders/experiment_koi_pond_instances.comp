@@ -1,0 +1,148 @@
+#version 460
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct KoiAgentGpu {
+    vec4 kinematics; // x, z, heading, speed
+    vec4 traits;     // phase, size, pattern seed, turn rate
+};
+
+struct InstanceData {
+    mat4 model;
+    vec4 baseColorTint;
+    vec4 pbrOverride;
+    vec4 velocity;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer RoomBundle {
+    KoiAgentGpu bundleAgents[];
+};
+layout(std430, set = 0, binding = 1) writeonly buffer InstanceOutput {
+    InstanceData instances[];
+};
+layout(std430, set = 0, binding = 2) readonly buffer RippleField {
+    uint rippleWords[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint fishCount;
+    uint sourceAgentOffset;
+    uint rippleAxis;
+    uint rippleWordOffset;
+
+    float pondHalfWidth;
+    float pondHalfHeight;
+    float waveHeight;
+    float windSpeed;
+
+    float timeSeconds;
+    float surfaceBias;
+    float emissiveScale;
+    float padding1;
+} pc;
+
+vec3 koi_tint(float seed) {
+    const float band = fract(seed * 2.731 + 0.173);
+    if (band < 0.34) return vec3(0.96, 0.27, 0.055);
+    if (band < 0.67) return vec3(0.93, 0.91, 0.78);
+    return vec3(0.12, 0.095, 0.075);
+}
+
+float ripple_at(int x, int y) {
+    const int n = int(pc.rippleAxis);
+    x = clamp(x, 0, n - 1);
+    y = clamp(y, 0, n - 1);
+    const uint cell = uint(y) * pc.rippleAxis + uint(x);
+    return uintBitsToFloat(rippleWords[pc.rippleWordOffset + cell * 2u]);
+}
+
+vec4 cubic_bspline_weights(float t) {
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    const float omt = 1.0 - t;
+    return vec4(
+        (omt * omt * omt) / 6.0,
+        (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+        (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+        t3 / 6.0);
+}
+
+float sample_ripple(vec2 worldXZ) {
+    const vec2 uv = clamp(vec2(
+        worldXZ.x / (2.0 * pc.pondHalfWidth) + 0.5,
+        worldXZ.y / (2.0 * pc.pondHalfHeight) + 0.5), 0.0, 1.0);
+    const vec2 texel = uv * float(pc.rippleAxis - 1u);
+    const ivec2 base = ivec2(floor(texel));
+    const vec2 f = fract(texel);
+    const vec4 wx = cubic_bspline_weights(f.x);
+    const vec4 wy = cubic_bspline_weights(f.y);
+    float sum = 0.0;
+    for (int j = -1; j <= 2; ++j) {
+        float row = 0.0;
+        for (int i = -1; i <= 2; ++i) {
+            row += wx[i + 1] * ripple_at(base.x + i, base.y + j);
+        }
+        sum += wy[j + 1] * row;
+    }
+    return sum;
+}
+
+float surface_height(vec2 worldXZ) {
+    const float wavelengths[4] = float[4](2.9, 1.6, 0.85, 0.42);
+    const float amplitudes[4] = float[4](1.00, 0.69, 0.44, 0.25);
+    const vec2 directions[4] = vec2[4](
+        vec2(0.92, 0.39), vec2(-0.31, 0.95),
+        vec2(0.62, -0.78), vec2(-0.87, -0.49));
+
+    float wave = sample_ripple(worldXZ) * 1.8;
+    for (int i = 0; i < 4; ++i) {
+        const float k = 6.28318530718 / wavelengths[i];
+        const float omega = sqrt(9.81 * k) * (0.55 + pc.windSpeed * 0.16);
+        const float phase = dot(directions[i], worldXZ) * k + pc.timeSeconds * omega;
+        wave += pc.waveHeight * amplitudes[i] * sin(phase);
+    }
+    return wave;
+}
+
+void main() {
+    const uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.fishCount) return;
+
+    const KoiAgentGpu fish = bundleAgents[pc.sourceAgentOffset + index];
+    const float heading = fish.kinematics.z;
+    const float speed = fish.kinematics.w;
+    const float size = max(0.25, fish.traits.y);
+    const float phase = fish.traits.x;
+
+    const vec3 forward = vec3(cos(heading), 0.0, sin(heading));
+    const vec3 side = vec3(-forward.z, 0.0, forward.x);
+    const float bodyLength = 0.38 * size;
+    const float bodyHeight = 0.095 * size;
+    const float bodyWidth = 0.145 * size;
+    const float bob = sin(phase) * 0.018 * size;
+    const vec2 worldXZ = fish.kinematics.xy;
+    const float waterY = surface_height(worldXZ);
+
+    // Evaluate overhead wave/ripple curvature lens focusing onto the submerged fish
+    const float probeStep = 0.045;
+    const float hpx = surface_height(worldXZ + vec2(probeStep, 0.0));
+    const float hmx = surface_height(worldXZ - vec2(probeStep, 0.0));
+    const float hpz = surface_height(worldXZ + vec2(0.0, probeStep));
+    const float hmz = surface_height(worldXZ - vec2(0.0, probeStep));
+    const float laplacian = (hpx - 2.0 * waterY + hmx + hpz - 2.0 * waterY + hmz) / (probeStep * probeStep);
+    const float causticShimmer = clamp(max(-laplacian * 0.018, 0.0), 0.0, 0.65);
+
+    mat4 model = mat4(1.0);
+    model[0] = vec4(forward * bodyLength, 0.0);
+    model[1] = vec4(0.0, bodyHeight, 0.0, 0.0);
+    model[2] = vec4(side * bodyWidth, 0.0);
+    model[3] = vec4(worldXZ.x, waterY + pc.surfaceBias + bob,
+                    worldXZ.y, 1.0);
+
+    vec3 tint = koi_tint(fish.traits.z);
+    tint += vec3(0.18, 0.28, 0.26) * causticShimmer;
+    instances[index].model = model;
+    instances[index].baseColorTint = vec4(clamp(tint, vec3(0.0), vec3(1.0)), 1.0);
+    instances[index].pbrOverride = vec4(0.0, 0.20, 0.0, pc.emissiveScale * (1.0 + causticShimmer * 1.4));
+    instances[index].velocity = vec4(forward * speed, 0.0);
+}

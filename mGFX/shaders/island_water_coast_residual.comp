@@ -1,0 +1,79 @@
+#version 460
+// Presentation-only Clearwater cascade split. The coastal solver remains the
+// source of canonical depth, wetness, momentum, foam and mass. Add only the
+// paired ocean's cascades 0/1 and ripple, never its boundary-forced cascade 2.
+// Depth/edge attenuation is artistic clearance, not a shoaling model.
+layout(local_size_x=8,local_size_y=8) in;
+layout(std430,set=0,binding=0) readonly buffer Base { uint base[]; };
+layout(std430,set=0,binding=1) readonly buffer Bed { float bed[]; };
+layout(std430,set=0,binding=2) readonly buffer Spectrum { uint spectrum[]; };
+layout(std430,set=0,binding=3) readonly buffer Ripple { uint ripple[]; };
+layout(std430,set=0,binding=4) writeonly buffer Result { uint result[]; };
+layout(push_constant) uniform Push {
+    uint nx,nz,spectrumAxis,rippleAxis;
+    uint spectrumOffset,rippleOffset;
+    float cascade0,cascade1,rippleStrength;
+    uint seamSubdivisions;
+} pc;
+float finiteOrZero(float x) { return isnan(x)||isinf(x) ? 0.0 : x; }
+float value(uint id,uint word) { return uintBitsToFloat(base[id*12u+word]); }
+bool eligible(uint id) {
+    uint flags=base[id*12u+11u];
+    return (flags&0x01000000u)!=0u && (flags&0x02000000u)==0u && value(id,9u)>0.5;
+}
+vec4 weights(float t) { float s=1.0-t,t2=t*t,t3=t2*t; return vec4(s*s*s,3*t3-6*t2+4,-3*t3+3*t2+3*t+1,t3)/6.0; }
+float spectralAt(uint plane,ivec2 q) {
+    int n=int(pc.spectrumAxis); q=(q%n+ivec2(n))%n;
+    return finiteOrZero(uintBitsToFloat(spectrum[pc.spectrumOffset+plane*pc.spectrumAxis*pc.spectrumAxis+uint(q.y)*pc.spectrumAxis+uint(q.x)]));
+}
+float sampleSpectrum(uint plane,vec2 world,float extent) {
+    vec2 p=fract(world/extent+0.5)*float(pc.spectrumAxis); ivec2 q=ivec2(floor(p));
+    vec4 wx=weights(fract(p.x)),wz=weights(fract(p.y)); float h=0.0;
+    for(int z=-1;z<=2;++z) for(int x=-1;x<=2;++x) h+=wx[x+1]*wz[z+1]*spectralAt(plane,q+ivec2(x,z));
+    return h;
+}
+float rippleAt(ivec2 q) {
+    q=clamp(q,ivec2(0),ivec2(int(pc.rippleAxis)-1));
+    return finiteOrZero(uintBitsToFloat(ripple[pc.rippleOffset+(uint(q.y)*pc.rippleAxis+uint(q.x))*2u]));
+}
+float sampleRipple(vec2 world) {
+    vec2 p=fract(world*0.045+0.5)*float(pc.rippleAxis-1u); ivec2 q=ivec2(floor(p));
+    vec4 wx=weights(fract(p.x)),wz=weights(fract(p.y)); float h=0.0;
+    for(int z=-1;z<=2;++z) for(int x=-1;x<=2;++x) h+=wx[x+1]*wz[z+1]*rippleAt(q+ivec2(x,z));
+    return h;
+}
+float coastResidualEdgeWeight(uint edge,uint seamSubdivisions) {
+    // The base surface already blends toward the full ocean edge profile.
+    // The complementary weight prevents adding its short waves twice; the
+    // existing wider taper keeps the detail transition gradual for small grids.
+    return smoothstep(0.0,8.0,float(edge)) *
+           smoothstep(0.0,float(seamSubdivisions),float(edge));
+}
+vec3 composed(uint id) {
+    vec3 p=vec3(value(id,0u),value(id,1u),value(id,2u));
+    if(!eligible(id)) return p;
+    uint x=id%pc.nx,z=id/pc.nx;
+    uint edge=min(min(x,pc.nx-1u-x),min(z,pc.nz-1u-z));
+    if(edge==0u) return p; // preserve the exact paired edge position and normal
+    float depth=p.y-bed[id];
+    if(isnan(depth)||isinf(depth)||depth<=0.0) return p;
+    float detail=sampleSpectrum(0u,p.xz,pc.cascade0)+0.72*sampleSpectrum(1u,p.xz,pc.cascade1)+pc.rippleStrength*sampleRipple(p.xz);
+    float attenuation=smoothstep(0.0,1.5,depth)*coastResidualEdgeWeight(edge,pc.seamSubdivisions);
+    // A visual trough must remain strictly above the sampled bed.
+    p.y+=max(-0.5*depth,finiteOrZero(detail)*attenuation);
+    return p;
+}
+void main() {
+    uvec2 c=gl_GlobalInvocationID.xy; if(c.x>=pc.nx || c.y>=pc.nz) return;
+    uint id=c.y*pc.nx+c.x,o=id*12u;
+    for(uint k=0u;k<12u;++k) result[o+k]=base[o+k];
+    if(!eligible(id) || c.x==0u || c.y==0u || c.x+1u==pc.nx || c.y+1u==pc.nz) return;
+    vec3 p=composed(id);
+    result[o]=floatBitsToUint(p.x); result[o+1u]=floatBitsToUint(p.y); result[o+2u]=floatBitsToUint(p.z);
+    uint left=id-1u,right=id+1u,above=id-pc.nx,below=id+pc.nx;
+    vec3 dx=(eligible(right)?composed(right):p)-(eligible(left)?composed(left):p);
+    vec3 dz=(eligible(below)?composed(below):p)-(eligible(above)?composed(above):p);
+    vec3 n=cross(dz,dx); if(dot(n,n)>1e-12) {
+        n=normalize(n); result[o+3u]=floatBitsToUint(n.x); result[o+4u]=floatBitsToUint(n.y); result[o+5u]=floatBitsToUint(n.z);
+    }
+}

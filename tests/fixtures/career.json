@@ -1,0 +1,11 @@
+{
+  "schema": "mdojoxr.career.v1",
+  "sessionsPlayed": 3,
+  "totalPlaySeconds": 42.500,
+  "totalDeflectionsEver": 12,
+  "totalDronesDestroyedEver": 9,
+  "totalOffHandBlocksEver": 4,
+  "bestComboEver": 7,
+  "totalPromptsEver": 11,
+  "achievementsEverMask": 5
+}

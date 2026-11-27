@@ -1,0 +1,233 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct DrawIndexedIndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+struct BoundingSphere {
+    vec3 center;
+    float radius;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer BoundsBuffer {
+    BoundingSphere worldBounds[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer IndirectBuffer {
+    DrawIndexedIndirectCommand indirectDraws[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer InDrawArgs {
+    DrawIndexedIndirectCommand inDraws[];
+};
+
+layout(set = 0, binding = 3) uniform sampler2D hzbDepth;
+
+layout(std430, set = 0, binding = 4) buffer HistoryBuffer {
+    uint wasVisible[];
+};
+
+layout(push_constant) uniform PushConstants {
+    mat4 view;
+    mat4 proj;
+    // Six Gribb-Hartmann frustum planes, EXTRACTED ON THE HOST
+    // (CullingPass::extractClipPlanes) from the ROWS of proj*view via glm::row,
+    // pre-normalized (xyz unit length) with the Vulkan [0,1] near convention.
+    // Doing it host-side means the column-vs-row hazard (GLM is column-major;
+    // GLSL mat[i] indexes columns) is policed in exactly ONE place instead of
+    // being re-derived — and mis-derived — by all 64 lanes of every workgroup.
+    // Layout: vec4(nx, ny, nz, d); a point is inside when dot(n, p) + d >= 0.
+    vec4 clipPlanes[6]; // left, right, bottom, top, near, far
+    uint drawCount;
+    uint outOffset;
+    uint cullMode; // 0=Frustum, 1=Early(visible last frame), 2=Late(hidden last frame)
+    uint historyBase; // first visibility-history element owned by this view lane
+    float hzbWidth;
+    float hzbHeight;
+} pc;
+
+bool frustumCull(vec3 center, float radius) {
+    // Planes arrive pre-normalized from the host, so each lane just does six
+    // signed-distance tests. Reject only strictly outside: a sphere tangent
+    // to a plane remains visible, matching the host-side classifier.
+    for (int i = 0; i < 6; ++i) {
+        float distance = dot(pc.clipPlanes[i].xyz, center) + pc.clipPlanes[i].w;
+        // Overflow can occur before finite terms cancel; only a finite
+        // distance can prove the sphere is outside this plane.
+        if (!isnan(distance) && !isinf(distance) && distance < -radius) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool finiteVec3(vec3 value) {
+    return !any(isnan(value)) && !any(isinf(value));
+}
+
+bool validClipCorner(vec4 corner) {
+    return corner.w > 0.0 && !any(isnan(corner)) && !any(isinf(corner));
+}
+
+// LateCull must publish visibility even when projection cannot be trusted.
+// EarlyCull already draws objects visible last frame; LateCull draws the rest.
+bool retainUncertainOcclusion(uint historyIndex, bool visibleLastFrame) {
+    wasVisible[historyIndex] = 1u;
+    return !visibleLastFrame;
+}
+
+bool occlusionCull(vec3 center, float radius, uint gID) {
+    if (pc.cullMode == 0u) return true;
+
+    uint historyIndex = pc.historyBase + gID;
+    bool visibleLastFrame = (wasVisible[historyIndex] != 0u);
+    
+    if (pc.cullMode == 1u) {
+        return visibleLastFrame;
+    }
+
+    vec3 viewCenter = (pc.view * vec4(center, 1.0)).xyz;
+    if (!finiteVec3(viewCenter)) {
+        return retainUncertainOcclusion(historyIndex, visibleLastFrame);
+    }
+    
+    // Bounds in view space
+    vec3 minXYZ = viewCenter - vec3(radius);
+
+    // Near-straddle / camera-inside sentinel: the AABB projection below divides
+    // by clip.w and assumes every corner is strictly in front of the camera
+    // (view.z < 0). viewCenter.z + radius is the largest z any AABB corner can
+    // reach, so the moment it crosses 0 the box touches or straddles the near
+    // plane — projecting it would flip w through zero and produce garbage NDC.
+    // Conservatively keep the object (fully-behind boxes are already frustum-
+    // culled by the near plane, so this only fires for genuine straddlers).
+    if (viewCenter.z + radius >= 0.0) {
+        return retainUncertainOcclusion(historyIndex, visibleLastFrame);
+    }
+
+    // Project view-space AABB to clip space via linear column differentials:
+    // Because clip = pc.proj * vec4(x, y, z, 1.0) is affine in (x, y, z),
+    // all 8 corners derive from 1 mat4*vec4 multiply + 3 scaled column steps.
+    float diam = 2.0 * radius;
+    vec4 baseClip = pc.proj * vec4(minXYZ, 1.0);
+    vec4 stepX    = pc.proj[0] * diam;
+    vec4 stepY    = pc.proj[1] * diam;
+    vec4 stepZ    = pc.proj[2] * diam;
+
+    vec4 p0 = baseClip;
+    vec4 p1 = baseClip + stepX;
+    vec4 p2 = baseClip + stepY;
+    vec4 p3 = p1 + stepY;
+    vec4 p4 = baseClip + stepZ;
+    vec4 p5 = p4 + stepX;
+    vec4 p6 = p4 + stepY;
+    vec4 p7 = p5 + stepY;
+
+    // Finite source bounds can overflow during the view/projection math.
+    // Never divide by an invalid W or pass invalid coordinates to textureLod.
+    if (!validClipCorner(p0) || !validClipCorner(p1) ||
+        !validClipCorner(p2) || !validClipCorner(p3) ||
+        !validClipCorner(p4) || !validClipCorner(p5) ||
+        !validClipCorner(p6) || !validClipCorner(p7)) {
+        return retainUncertainOcclusion(historyIndex, visibleLastFrame);
+    }
+    p0.xyz /= p0.w; p1.xyz /= p1.w; p2.xyz /= p2.w; p3.xyz /= p3.w;
+    p4.xyz /= p4.w; p5.xyz /= p5.w; p6.xyz /= p6.w; p7.xyz /= p7.w;
+    if (!finiteVec3(p0.xyz) || !finiteVec3(p1.xyz) ||
+        !finiteVec3(p2.xyz) || !finiteVec3(p3.xyz) ||
+        !finiteVec3(p4.xyz) || !finiteVec3(p5.xyz) ||
+        !finiteVec3(p6.xyz) || !finiteVec3(p7.xyz)) {
+        return retainUncertainOcclusion(historyIndex, visibleLastFrame);
+    }
+
+    vec2 minXY = min(min(min(p0.xy, p1.xy), min(p2.xy, p3.xy)), min(min(p4.xy, p5.xy), min(p6.xy, p7.xy)));
+    vec2 maxXY = max(max(max(p0.xy, p1.xy), max(p2.xy, p3.xy)), max(max(p4.xy, p5.xy), max(p6.xy, p7.xy)));
+    
+    // Nearest depth of AABB in NDC (Vulkan depth [0,1]). Clamp to the valid
+    // range: a corner sitting just past the near plane can round to a tiny
+    // negative depth, which would compare wrongly against the [0,1] HZB.
+    float minDepth = min(min(min(p0.z, p1.z), min(p2.z, p3.z)), min(min(p4.z, p5.z), min(p6.z, p7.z)));
+    minDepth = clamp(minDepth, 0.0, 1.0);
+
+    minXY = minXY * 0.5 + 0.5;
+    maxXY = maxXY * 0.5 + 0.5;
+    minXY = clamp(minXY, 0.0, 1.0);
+    maxXY = clamp(maxXY, 0.0, 1.0);
+
+    // Expand by one base pixel to retain raster/projection boundary coverage.
+    // Use actual mip extents: odd pyramids do not follow an exact 2^lod scale.
+    ivec2 baseSize = textureSize(hzbDepth, 0);
+    vec2 pixel = 1.0 / vec2(baseSize);
+    minXY = max(minXY - pixel, vec2(0.0));
+    maxXY = min(maxXY + pixel, vec2(1.0));
+    vec2 size = (maxXY - minXY) * vec2(baseSize);
+    float maxDim = max(size.x, size.y);
+    float estimatedLod = ceil(log2(max(maxDim, 1.0)));
+    if (any(isnan(size)) || any(isinf(size)) || isnan(estimatedLod) || isinf(estimatedLod)) {
+        return retainUncertainOcclusion(historyIndex, visibleLastFrame);
+    }
+
+    // Four corners are complete only when at most two texels intersect each
+    // axis. floor(log2(span)) can span THREE bins and miss an interior far texel.
+    // Verify integer coverage, coarsening if rounding or odd extents require it.
+    int lastLod = textureQueryLevels(hzbDepth) - 1;
+    int lod = clamp(int(estimatedLod), 0, lastLod);
+    ivec2 first, last;
+    for (;;) {
+        ivec2 extent = textureSize(hzbDepth, lod);
+        first = clamp(ivec2(floor(minXY * vec2(extent))), ivec2(0), extent - 1);
+        last = clamp(ivec2(floor(maxXY * vec2(extent))), ivec2(0), extent - 1);
+        if (all(lessThanEqual(last - first, ivec2(1))) || lod == lastLod) break;
+        ++lod;
+    }
+    // A deliberately partial pyramid may have no coarse enough level. Retain
+    // the draw rather than claiming four samples cover an arbitrary rectangle.
+    if (any(greaterThan(last - first, ivec2(1)))) {
+        return retainUncertainOcclusion(historyIndex, visibleLastFrame);
+    }
+    float d1 = texelFetch(hzbDepth, first, lod).r;
+    float d2 = texelFetch(hzbDepth, ivec2(last.x, first.y), lod).r;
+    float d3 = texelFetch(hzbDepth, ivec2(first.x, last.y), lod).r;
+    float d4 = texelFetch(hzbDepth, last, lod).r;
+    vec4 depths = vec4(d1, d2, d3, d4);
+    if (any(isnan(depths)) || any(isinf(depths))) {
+        return retainUncertainOcclusion(historyIndex, visibleLastFrame);
+    }
+    
+    float hzbDepthMax = max(max(d1, d2), max(d3, d4));
+    
+    // If instance is strictly further than the HZB depth, it is occluded.
+    // LateCull updates wasVisible[] for ALL frustum-visible objects so the next
+    // frame's EarlyCull only replays objects that survived the current HZB test,
+    // while LateOpaqueScene only draws newly disoccluded objects (!visibleLastFrame).
+    bool visible = (minDepth <= hzbDepthMax);
+    wasVisible[historyIndex] = visible ? 1u : 0u;
+    return visible && !visibleLastFrame;
+}
+
+void main() {
+    uint gID = gl_GlobalInvocationID.x;
+    if (gID >= pc.drawCount) return;
+
+    BoundingSphere bs = worldBounds[gID];
+    DrawIndexedIndirectCommand cmd = inDraws[gID];
+
+    bool inFrustum = frustumCull(bs.center, bs.radius);
+    if (!inFrustum) {
+        if (pc.cullMode == 2u) {
+            wasVisible[pc.historyBase + gID] = 0u;
+        }
+        cmd.instanceCount = 0u;
+    } else if (!occlusionCull(bs.center, bs.radius, gID)) {
+        cmd.instanceCount = 0u;
+    }
+    
+    indirectDraws[pc.outOffset + gID] = cmd;
+}

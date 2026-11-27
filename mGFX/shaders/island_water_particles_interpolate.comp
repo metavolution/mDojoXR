@@ -1,0 +1,16 @@
+#version 460
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer OldParticles { vec4 oldPosition[]; };
+layout(set=0,binding=1,std430) readonly buffer NewParticles { vec4 newPosition[]; };
+layout(set=0,binding=2,std430) writeonly buffer OutputParticles { vec4 outputPosition[]; };
+layout(push_constant) uniform Push {
+    uint count, oldOffset, newOffset, transformMethods;
+    float factor;
+} pc;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if (i>=pc.count) return;
+    vec3 p=mix(oldPosition[pc.oldOffset+i].xyz,newPosition[pc.newOffset+i].xyz,pc.factor);
+    if (pc.transformMethods!=0u) p=vec3((p.x-0.8)*3.0,p.y*3.0,(p.z-0.8)*3.0);
+    outputPosition[i]=vec4(p,1.0);
+}

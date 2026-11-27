@@ -1,0 +1,56 @@
+#version 460
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Agents { uint agent[]; };
+layout(std430,set=0,binding=1) readonly buffer Ripples { uint ripple[]; };
+layout(std430,set=0,binding=2) readonly buffer Bed { uint bed[]; };
+struct InstanceData { mat4 model; vec4 baseColorTint; vec4 pbrOverride; vec4 velocity; };
+layout(std430,set=0,binding=3) writeonly buffer Instances { InstanceData instances[]; };
+layout(push_constant) uniform Push {
+    uint count,agentOffset,rippleOffset,axis;
+    uint hasBed,bedAxis,pad0,pad1;
+    float centerX,centerZ,meanLevel,width;
+    float lengthM,timeSeconds,waveHeight,windSpeed;
+} pc;
+float h(int x,int z) {
+    int n=int(pc.axis); x=clamp(x,0,n-1); z=clamp(z,0,n-1);
+    return uintBitsToFloat(ripple[pc.rippleOffset+2u*(uint(z)*pc.axis+uint(x))]);
+}
+vec4 weights(float t) {
+    float t2=t*t,t3=t2*t,s=1.0-t;
+    return vec4(s*s*s,3.0*t3-6.0*t2+4.0,-3.0*t3+3.0*t2+3.0*t+1.0,t3)/6.0;
+}
+float surface(vec2 pos) {
+    vec2 q=clamp(pos/vec2(pc.width,pc.lengthM)+0.5,0.0,1.0)*float(pc.axis-1u);
+    ivec2 base=ivec2(floor(q)); vec2 f=fract(q); vec4 wx=weights(f.x),wz=weights(f.y);
+    float value=0.0;
+    for(int j=-1;j<=2;++j) for(int i=-1;i<=2;++i) value+=wx[i+1]*wz[j+1]*h(base.x+i,base.y+j);
+    value*=1.8;
+    const float wl[4]=float[4](2.9,1.6,.85,.42), amp[4]=float[4](1.0,.69,.44,.25);
+    const vec2 dir[4]=vec2[4](vec2(.92,.39),vec2(-.31,.95),vec2(.62,-.78),vec2(-.87,-.49));
+    for(int i=0;i<4;++i) { float k=6.28318530718/wl[i];
+        value+=pc.waveHeight*amp[i]*sin(dot(dir[i],pos)*k+pc.timeSeconds*sqrt(9.81*k)*(.55+pc.windSpeed*.16)); }
+    return pc.meanLevel+value;
+}
+void main() {
+    uint i=gl_GlobalInvocationID.x; if(i>=pc.count) return;
+    uint o=pc.agentOffset+i*8u;
+    vec2 p=vec2(uintBitsToFloat(agent[o]),uintBitsToFloat(agent[o+1u]));
+    float heading=uintBitsToFloat(agent[o+2u]), speed=uintBitsToFloat(agent[o+3u]);
+    float phase=uintBitsToFloat(agent[o+4u]), size=max(.25,uintBitsToFloat(agent[o+5u]));
+    float seed=uintBitsToFloat(agent[o+6u]);
+    vec3 forward=vec3(cos(heading),0.0,sin(heading)), side=vec3(-forward.z,0.0,forward.x);
+    float y=surface(p)-.16+sin(phase)*.018*size;
+    if(pc.hasBed!=0u) {
+        vec2 uv=clamp(p/vec2(pc.width,pc.lengthM)+.5,0.0,1.0);
+        uvec2 b=uvec2(round(uv*float(pc.bedAxis-1u)));
+        float floorY=uintBitsToFloat(bed[b.y*pc.bedAxis+b.x]);
+        y=max(y,floorY+.10*size);
+    }
+    mat4 model=mat4(1.0);
+    model[0]=vec4(forward*(.38*size),0.0); model[1]=vec4(0.0,.095*size,0.0,0.0);
+    model[2]=vec4(side*(.145*size),0.0); model[3]=vec4(pc.centerX+p.x,y,pc.centerZ+p.y,1.0);
+    float band=fract(seed*2.731+.173);
+    vec3 tint=band<.34?vec3(.96,.27,.055):band<.67?vec3(.93,.91,.78):vec3(.12,.095,.075);
+    instances[i].model=model; instances[i].baseColorTint=vec4(tint,1.0);
+    instances[i].pbrOverride=vec4(0.0,.20,0.0,0.0); instances[i].velocity=vec4(forward*speed,0.0);
+}

@@ -1,0 +1,348 @@
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+
+//!variant EPI_WORLD_DENSE_STAGE=1
+//!variant EPI_WORLD_DENSE_STAGE=2
+//!variant EPI_WORLD_DENSE_STAGE=3
+#ifndef EPI_WORLD_DENSE_STAGE
+#define EPI_WORLD_DENSE_STAGE 0
+#endif
+
+// -----------------------------------------------------------------------------
+// Educational Annotation: VULKAN COMPUTE WORLD BATCHING
+// -----------------------------------------------------------------------------
+// This compute shader completely offloads procedural world instance batching
+// from the CPU to the GPU. It reads a renderer-owned snapshot of an accepted
+// world publication, analytically constructs the T*R*S matrices, and populates
+// VkDrawIndexedIndirectCommand structs for purely GPU-driven presentation.
+// -----------------------------------------------------------------------------
+
+#if EPI_WORLD_DENSE_STAGE == 2
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+#else
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+// Mirror SculptureWorldRenderBridge's primitive and material capacities. Keep
+// this as an explicit shader-side contract because GLSL cannot consume the C++
+// constexpr directly.
+const uint EPI_WORLD_PRIMITIVE_COUNT = 8u;
+// Mirrors SculptureWorldRenderBridge::kMaterialBandCapacity. World instances
+// carry one of three immutable semantic roles: Form, Structure, or Accent.
+const uint EPI_WORLD_MATERIAL_BAND_COUNT = 3u;
+const uint EPI_WORLD_BATCH_COUNT = EPI_WORLD_PRIMITIVE_COUNT * EPI_WORLD_MATERIAL_BAND_COUNT;
+const uint EPI_WORLD_ANISOTROPIC_SCALE_FLAG = 0x80000000u;
+const uint EPI_WORLD_ABI_VERSION = 3u;
+const uint EPI_WORLD_MAX_INSTANCES = 16384u;
+
+#if EPI_WORLD_DENSE_STAGE <= 1
+shared uint s_batchCounts[EPI_WORLD_BATCH_COUNT];
+shared uint s_batchBase[EPI_WORLD_BATCH_COUNT];
+#endif
+
+struct WorldInstanceGpu {
+    vec4 positionScale;
+    vec4 axisScale;
+    vec4 orientation;
+    vec4 tintEmission;
+    vec4 pbrOverride;
+    uint primitiveId;
+    uint materialBand;
+    uint flags;
+    uint sourceIndex;
+};
+
+struct InstanceData {
+    mat4 model;
+    vec4 baseColorTint;
+    vec4 pbrOverride;
+    vec4 velocity;
+};
+
+struct DrawIndexedIndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer SourceInstances {
+    // WorldFrameGpu (32 bytes). This is an exact std430 mirror of
+    // world_gpu_abi::WorldFrameGpu / SculptureWorldGpuAbi.clh. Keep each
+    // scalar explicit: grouping the first two fields as `uvec2 generation`
+    // shifts activeInstanceCount onto the generation slot and causes the
+    // GPU-only route to compact the wrong number of instances.
+    uint frameAbiVersion;
+    uint frameByteSize;
+    uint generation;
+    uint activeInstanceCount;
+    float time;
+    float deltaSeconds;
+    float morph;
+    float reserved;
+    
+    // WorldRecipeGpu (32 bytes), also kept in the host/OpenCL field order.
+    uint recipeAbiVersion;
+    uint recipeByteSize;
+    uint generatorId;
+    uint primitiveId;
+    uint instanceBudget;
+    uint generatorHz;
+    uint materialBandCount;
+    uint flags;
+    
+    WorldInstanceGpu instances[];
+} source;
+
+layout(std430, set = 0, binding = 1) writeonly buffer DestinationInstances {
+    InstanceData instances[];
+} dest;
+
+layout(std430, set = 0, binding = 2) buffer IndirectDraws {
+    DrawIndexedIndirectCommand draws[]; // Indexed by primitiveId * MAX_BANDS + materialBand
+} indirect;
+
+#if EPI_WORLD_DENSE_STAGE > 0
+struct SelectedInstance {
+    vec4 scale;
+    uvec4 address; // x = batch (invalid >= batch count), y = local batch offset
+};
+layout(std430, set = 0, binding = 3) buffer SelectedInstances {
+    uvec2 batches[EPI_WORLD_BATCH_COUNT]; // prefix base/count, 192-byte header
+    SelectedInstance records[];
+} selected;
+#endif
+
+#if EPI_WORLD_DENSE_STAGE <= 1
+layout(push_constant) uniform CompactionPush {
+    // xyz = snapshot-local camera/focus, w = >0.5 enables distance-adaptive LOD & culling
+    vec4 cameraPosAndCullEnable;
+    // x = lod1Dist, y = lod2Dist, z = lod3Dist, w = maxRenderDistance (<=0 disables far clip)
+    vec4 lodDistancesAndMaxDist;
+    // xyz = normalized view forward vector, w = cos(halfConeFov) (<= -1.0 disables frustum cone test)
+    vec4 frustumForwardAndCosHalfFov;
+    // x = optical radius compensation blend (0..1, default 1.0 = full sqrt(stride)),
+    // y = minimum instance scale threshold (default 1e-5),
+    // z = protected caster radius about local focus (<=0 disables),
+    // w = conservative prototype origin-radius bound (>=1).
+    vec4 lodParams;
+} pc;
+#endif
+
+// Quaternion to Rotation Matrix
+mat4 quatToMat4(vec4 q) {
+    float xx = q.x * q.x;
+    float yy = q.y * q.y;
+    float zz = q.z * q.z;
+    float xy = q.x * q.y;
+    float xz = q.x * q.z;
+    float yz = q.y * q.z;
+    float wx = q.w * q.x;
+    float wy = q.w * q.y;
+    float wz = q.w * q.z;
+
+    mat4 m = mat4(1.0);
+    m[0][0] = 1.0 - 2.0 * (yy + zz);
+    m[0][1] = 2.0 * (xy + wz);
+    m[0][2] = 2.0 * (xz - wy);
+
+    m[1][0] = 2.0 * (xy - wz);
+    m[1][1] = 1.0 - 2.0 * (xx + zz);
+    m[1][2] = 2.0 * (yz + wx);
+
+    m[2][0] = 2.0 * (xz + wy);
+    m[2][1] = 2.0 * (yz - wx);
+    m[2][2] = 1.0 - 2.0 * (xx + yy);
+    return m;
+}
+
+// Sparse and dense scatter use the same presentation expansion. Classification
+// caches the final selected scale, so scatter cannot repeat a different LOD.
+InstanceData expandInstance(WorldInstanceGpu src, vec3 localScale) {
+    vec4 q = src.orientation / sqrt(dot(src.orientation, src.orientation));
+    InstanceData result;
+    result.model = quatToMat4(q);
+    result.model[0] *= localScale.x;
+    result.model[1] *= localScale.y;
+    result.model[2] *= localScale.z;
+    result.model[3] = vec4(src.positionScale.xyz, 1.0);
+    result.baseColorTint = vec4(src.tintEmission.xyz, 1.0);
+    result.pbrOverride = vec4(src.pbrOverride.xy, src.pbrOverride.z,
+                            max(src.tintEmission.w, src.pbrOverride.w));
+    result.velocity = vec4(0.0);
+    return result;
+}
+
+void main() {
+#if EPI_WORLD_DENSE_STAGE == 2
+    // A separate globally ordered dispatch sees all count workgroups. A shared
+    // barrier in the count kernel cannot publish a global prefix safely.
+    uint base = 0u;
+    for (uint batch = 0u; batch < EPI_WORLD_BATCH_COUNT; ++batch) {
+        uint count = min(indirect.draws[batch].instanceCount,
+                         EPI_WORLD_MAX_INSTANCES - base);
+        indirect.draws[batch].instanceCount = count;
+        indirect.draws[batch].firstInstance = base;
+        selected.batches[batch] = uvec2(base, count);
+        base += count;
+    }
+#elif EPI_WORLD_DENSE_STAGE == 3
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= EPI_WORLD_MAX_INSTANCES) return;
+    uint batch = selected.records[idx].address.x;
+    if (batch >= EPI_WORLD_BATCH_COUNT) return;
+    uint offset = selected.records[idx].address.y;
+    uint base = selected.batches[batch].x;
+    if (offset >= selected.batches[batch].y
+        || base >= EPI_WORLD_MAX_INSTANCES
+        || offset >= EPI_WORLD_MAX_INSTANCES - base) return;
+    dest.instances[base + offset] = expandInstance(
+        source.instances[idx], selected.records[idx].scale.xyz);
+#else
+    uint idx = gl_GlobalInvocationID.x;
+    uint localId = gl_LocalInvocationIndex;
+
+#if EPI_WORLD_DENSE_STAGE == 1
+    if (idx < EPI_WORLD_MAX_INSTANCES) {
+        selected.records[idx].address.x = 0xffffffffu;
+    }
+#endif
+    if (localId < EPI_WORLD_BATCH_COUNT) {
+        s_batchCounts[localId] = 0u;
+        s_batchBase[localId] = 0u;
+    }
+    barrier();
+
+    // The external buffer is not a C++ object: reject an old producer before
+    // interpreting its 64-byte records with this version-3, 80-byte stride.
+    bool valid = (source.frameAbiVersion == EPI_WORLD_ABI_VERSION
+        && source.frameByteSize == 32u
+        && source.recipeAbiVersion == EPI_WORLD_ABI_VERSION
+        && source.recipeByteSize == 32u
+        && idx < source.activeInstanceCount && idx < EPI_WORLD_MAX_INSTANCES);
+
+    uint batchIndex = 0u;
+    vec3 selectedScale = vec3(0.0);
+    WorldInstanceGpu src;
+
+    if (valid) {
+        src = source.instances[idx];
+        float minScaleThreshold = max(pc.lodParams.y, 1.0e-6);
+        float qLen2 = dot(src.orientation, src.orientation);
+
+        if (src.primitiveId >= EPI_WORLD_PRIMITIVE_COUNT
+            || src.materialBand >= EPI_WORLD_MATERIAL_BAND_COUNT
+            || any(isnan(src.positionScale)) || any(isinf(src.positionScale))
+            || any(isnan(src.orientation)) || any(isinf(src.orientation))
+            || src.positionScale.w <= minScaleThreshold
+            || qLen2 <= 1.0e-8) {
+            valid = false;
+        } else {
+            // Construct T*R*S. Existing worlds retain their uniform scale exactly;
+            // newly authored OpenCL records opt into axisScale through the dedicated
+            // high-bit flag, avoiding an accidental second procedural transform lane.
+            vec3 localScale = vec3(src.positionScale.w);
+            if ((src.flags & EPI_WORLD_ANISOTROPIC_SCALE_FLAG) != 0u) {
+                if (any(isnan(src.axisScale.xyz)) || any(isinf(src.axisScale.xyz))
+                    || any(lessThanEqual(src.axisScale.xyz, vec3(0.0)))) {
+                    valid = false;
+                } else {
+                    localScale *= src.axisScale.xyz;
+                }
+            }
+
+            if (any(isnan(localScale)) || any(isinf(localScale))) valid = false;
+
+            // Optional GPU-driven frustum cone & distance-adaptive LOD compaction
+            if (valid && pc.cameraPosAndCullEnable.w > 0.5) {
+                vec3 toInst = src.positionScale.xyz - pc.cameraPosAndCullEnable.xyz;
+                float dist = length(toInst);
+                // Prototype bounds include offset centers; max axis scale also
+                // covers anisotropic source records after quaternion rotation.
+                float maxRadius = max(localScale.x, max(localScale.y, localScale.z))
+                    * max(pc.lodParams.w, 1.0);
+                bool protectedCaster = pc.lodParams.z > 0.0
+                    && (isinf(dist) || isinf(maxRadius)
+                        || (dist - maxRadius) <= pc.lodParams.z);
+
+                if (!protectedCaster && pc.lodDistancesAndMaxDist.w > 0.0 &&
+                    (dist - maxRadius) > pc.lodDistancesAndMaxDist.w) {
+                    valid = false;
+                }
+
+                float cosHalfCone = pc.frustumForwardAndCosHalfFov.w;
+                if (valid && !protectedCaster && cosHalfCone > -1.0 && dist > maxRadius) {
+                    vec3 dir = toInst / max(dist, 1.0e-5);
+                    float sinAngularRadius = clamp(maxRadius / dist, 0.0, 1.0);
+                    if (dot(dir, pc.frustumForwardAndCosHalfFov.xyz) < (cosHalfCone - sinAngularRadius)) {
+                        valid = false;
+                    }
+                }
+
+                // Potential casters retain every source record at its original
+                // scale; stride thinning/optical compensation can erase occlusion.
+                if (valid && !protectedCaster) {
+                    uint stride = 1u;
+                    if (dist > pc.lodDistancesAndMaxDist.z) {
+                        stride = 8u;
+                    } else if (dist > pc.lodDistancesAndMaxDist.y) {
+                        stride = 4u;
+                    } else if (dist > pc.lodDistancesAndMaxDist.x) {
+                        stride = 2u;
+                    }
+                    if (stride > 1u) {
+                        if ((idx & (stride - 1u)) != 0u) {
+                            valid = false;
+                        } else {
+                            float compensation = mix(1.0, sqrt(float(stride)), clamp(pc.lodParams.x, 0.0, 1.0));
+                            localScale *= compensation;
+                        }
+                    }
+                }
+            }
+
+            if (valid) {
+                selectedScale = localScale;
+                batchIndex = src.primitiveId * EPI_WORLD_MATERIAL_BAND_COUNT + src.materialBand;
+            }
+        }
+    }
+
+    // [EDUCATIONAL NOTE: Workgroup-Shared Histogram Batch Aggregation]
+    // Accumulating per-batch counts in fast on-chip shared memory first reduces
+    // global L2 atomicAdd contention on indirect.draws[b].instanceCount by up to
+    // 256x and assigns contiguous destination indices per workgroup so global
+    // InstanceData writes coalesce cleanly across cache lines.
+    uint localBatchOffset = 0u;
+    if (valid) {
+        localBatchOffset = atomicAdd(s_batchCounts[batchIndex], 1u);
+    }
+    barrier();
+
+    if (localId < EPI_WORLD_BATCH_COUNT) {
+        uint count = s_batchCounts[localId];
+        if (count > 0u) {
+            uint base = atomicAdd(indirect.draws[localId].instanceCount, count);
+            s_batchBase[localId] = base;
+            if (base + count > EPI_WORLD_MAX_INSTANCES) {
+                atomicMin(indirect.draws[localId].instanceCount, EPI_WORLD_MAX_INSTANCES);
+            }
+        }
+    }
+    barrier();
+
+    if (valid) {
+        uint dstIdx = s_batchBase[batchIndex] + localBatchOffset;
+        if (dstIdx < EPI_WORLD_MAX_INSTANCES) {
+#if EPI_WORLD_DENSE_STAGE == 1
+            selected.records[idx].scale = vec4(selectedScale, 0.0);
+            selected.records[idx].address = uvec4(batchIndex, dstIdx, 0u, 0u);
+#else
+            uint absoluteDstIdx = batchIndex * EPI_WORLD_MAX_INSTANCES + dstIdx;
+            dest.instances[absoluteDstIdx] = expandInstance(src, selectedScale);
+#endif
+        }
+    }
+#endif
+}

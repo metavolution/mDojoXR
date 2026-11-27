@@ -1,0 +1,282 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "lib/cluster_depth.glsl"
+#include "lib/cluster_light_contract.glsl"
+
+layout(local_size_x = 16, local_size_y = 9, local_size_z = 1) in;
+
+const uint GRID_X = 16;
+const uint GRID_Y = 9;
+const uint GRID_Z = kClusterDepthSlices;
+const uint MAX_LIGHTS_PER_CLUSTER = kClusterLightListCapacity;
+const uint WORKGROUP_SIZE = GRID_X * GRID_Y;
+const uint WG_SIZE = WORKGROUP_SIZE;
+const uint MAX_GLOBAL_INDICES = GRID_X * GRID_Y * GRID_Z * MAX_LIGHTS_PER_CLUSTER;
+
+struct GPULight {
+    vec4 positionKind;
+    vec4 colorRadiance;
+    vec4 spotParams;
+    vec4 auxiliary;
+    vec4 areaRight;
+    vec4 areaUp;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer LightsBlock {
+    uint activeCount; // Exclusive occupied slot span; kind < 0 filters None holes.
+    uint _pad[3];
+    GPULight lights[];
+} inLights;
+
+struct Cluster {
+    uint offset;
+    uint count;
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer ClusterGrid {
+    Cluster clusters[];
+};
+
+layout(std430, set = 0, binding = 2) buffer ClusterIndices {
+    uint globalIndexCount; // byte 0: atomic counter, reset by host
+    float depthScale;      // bytes 4 and 8: exact dispatched depth mapping
+    float depthBias;
+    uint indices[];
+} outIndices;
+
+layout(push_constant) uniform PushConstants {
+    mat4 view;
+    mat4 invProj;
+    uvec2 screenDims;
+    float zNear;
+    float zFar;
+    float scale;
+    float bias;
+} pc;
+
+shared vec4 sLightViewPosRadius[WORKGROUP_SIZE];
+shared vec4 sLightSpotDirCosOuter[WORKGROUP_SIZE];
+shared int  sLightKind[WORKGROUP_SIZE];
+shared uint s_wgTotalLightCount;
+shared uint s_wgGlobalBaseOffset;
+
+vec4 clipToView(vec4 clip) {
+    vec4 viewPos = pc.invProj * clip;
+    return viewPos / viewPos.w;
+}
+
+vec4 screen2View(vec4 screen) {
+    vec2 texCoord = screen.xy / vec2(pc.screenDims);
+    vec4 clip = vec4(vec2(texCoord.x, texCoord.y) * 2.0 - 1.0, screen.z, screen.w);
+    return clipToView(clip);
+}
+
+// Fast scalar Z-interval overlap check before full 3D sphere-AABB test
+bool testSphereZSlice(float viewZ, float radius, float aabbMinZ, float aabbMaxZ) {
+    return (viewZ + radius >= aabbMinZ) && (viewZ - radius <= aabbMaxZ);
+}
+
+// Check sphere vs AABB in view space
+bool testSphereAABB(vec3 center, float radius, vec3 aabbMin, vec3 aabbMax) {
+    vec3 p = clamp(center, aabbMin, aabbMax);
+    vec3 v = center - p;
+    return dot(v, v) <= (radius * radius);
+}
+
+// Exact trig-free bounding-sphere vs spot-cone test for acute/right cones (cosOuter in (0, 1)):
+// phi <= theta_outer + asin(R / d)  <=>  dot(v, dir) >= cosOuter * sqrt(d^2 - R^2) - sinOuter * R
+bool testSphereSpotCone(vec3 clusterCenter, float clusterRadius,
+                        vec3 lightViewPos, vec3 spotDirView, float cosOuter) {
+    if (cosOuter <= 0.0 || cosOuter >= 1.0) return true;
+    vec3 v = clusterCenter - lightViewPos;
+    float d2 = dot(v, v);
+    float r2 = clusterRadius * clusterRadius;
+    if (d2 <= r2) return true;
+    float sinOuter = sqrt(max(0.0, 1.0 - cosOuter * cosOuter));
+    return dot(v, spotDirView) >= (cosOuter * sqrt(d2 - r2) - sinOuter * clusterRadius);
+}
+
+void main() {
+    uint clusterIdx = gl_GlobalInvocationID.x + 
+                      gl_GlobalInvocationID.y * GRID_X + 
+                      gl_GlobalInvocationID.z * GRID_X * GRID_Y;
+    uint localIdx = gl_LocalInvocationIndex;
+    bool validCluster = (clusterIdx < GRID_X * GRID_Y * GRID_Z);
+
+    // One invocation publishes this dispatch's mapping, including empty-light
+    // frames. No invocation reads it until a later graph consumer runs.
+    if (all(equal(gl_GlobalInvocationID, uvec3(0)))) {
+        outIndices.depthScale = pc.scale;
+        outIndices.depthBias = pc.bias;
+    }
+
+    // globalIndexCount is reset host-side (vkCmdFillBuffer) before this
+    // dispatch. Resetting it from one thread here would race the atomicAdd
+    // of other workgroups — barrier() only synchronises within a workgroup.
+
+    // Calculate cluster min and max in screen space
+    vec2 tileSize = vec2(pc.screenDims) / vec2(GRID_X, GRID_Y);
+    
+    vec2 minPx = vec2(gl_GlobalInvocationID.xy) * tileSize;
+    vec2 maxPx = vec2(gl_GlobalInvocationID.xy + 1) * tileSize;
+
+    // View space depth for this slice
+    vec2 depthMapping = vec2(pc.scale, pc.bias);
+    uint slice = gl_GlobalInvocationID.z;
+    float sliceNear = slice == 0u ? pc.zNear : clusterDepthBoundary(slice, depthMapping);
+    float sliceFar  = slice + 1u == GRID_Z ? pc.zFar : clusterDepthBoundary(slice + 1u, depthMapping);
+
+    // Calculate cluster AABB in view space by unprojecting 4 corners at near and far
+    vec3 minXYZ = vec3(1e9);
+    vec3 maxXYZ = vec3(-1e9);
+    vec3 clusterCenter = vec3(0.0);
+    float clusterRadius = 0.0;
+
+    if (validCluster) {
+        vec4 corners[4];
+        corners[0] = screen2View(vec4(minPx.x, minPx.y, 0.0, 1.0));
+        corners[1] = screen2View(vec4(maxPx.x, minPx.y, 0.0, 1.0));
+        corners[2] = screen2View(vec4(minPx.x, maxPx.y, 0.0, 1.0));
+        corners[3] = screen2View(vec4(maxPx.x, maxPx.y, 0.0, 1.0));
+        
+        // Scale by depth: corner / abs(corner.z) is scale-invariant, avoiding 4 redundant normalize() calls
+        for(int i=0; i<4; i++) {
+            vec3 corner = corners[i].xyz;
+            float invAbsZ = 1.0 / max(abs(corner.z), 1e-6);
+            vec3 nearPos = corner * (sliceNear * invAbsZ);
+            vec3 farPos = corner * (sliceFar * invAbsZ);
+            
+            minXYZ = min(minXYZ, nearPos);
+            minXYZ = min(minXYZ, farPos);
+            maxXYZ = max(maxXYZ, nearPos);
+            maxXYZ = max(maxXYZ, farPos);
+        }
+
+        clusterCenter = 0.5 * (minXYZ + maxXYZ);
+        clusterRadius = length(maxXYZ - clusterCenter);
+    }
+
+    // Shared list of light indices for this cluster
+    uint visibleLights[MAX_LIGHTS_PER_CLUSTER];
+    uint visibleCount = 0u;
+
+    uint activeCount = min(inLights.activeCount, 4096u);
+
+    // Cooperatively transform lights into view space in batches of 144
+    // (one per thread in the 16x9 Z-slice workgroup) so pc.view * worldPos
+    // and spot-cone view-space normalization are computed once per Z-slice
+    // instead of 144 times per Z-slice.
+    for (uint batchBase = 0u; batchBase < activeCount; batchBase += WORKGROUP_SIZE) {
+        uint batchCount = min(WORKGROUP_SIZE, activeCount - batchBase);
+        if (localIdx < batchCount) {
+            GPULight light = inLights.lights[batchBase + localIdx];
+            int kind = int(light.positionKind.w);
+            sLightKind[localIdx] = kind;
+            if (kind > 0) {
+                vec3 worldPos = light.positionKind.xyz;
+                vec3 viewPos = (pc.view * vec4(worldPos, 1.0)).xyz;
+                float radius = light.auxiliary.y; // Range (<= 0 means no range cutoff)
+                sLightViewPosRadius[localIdx] = vec4(viewPos, radius);
+
+                if (kind == 2) {
+                    float cosOuter = light.auxiliary.x;
+                    vec3 spotDirWorld = light.spotParams.xyz;
+                    float dirLen2 = dot(spotDirWorld, spotDirWorld);
+                    if (cosOuter > 0.0 && cosOuter < 1.0 && dirLen2 > 1e-6) {
+                        vec3 spotDirView = normalize((pc.view * vec4(spotDirWorld, 0.0)).xyz);
+                        sLightSpotDirCosOuter[localIdx] = vec4(spotDirView, cosOuter);
+                    } else {
+                        sLightSpotDirCosOuter[localIdx] = vec4(0.0, 0.0, 0.0, -1.0);
+                    }
+                }
+            }
+        }
+        barrier();
+
+        if (validCluster) {
+            for (uint j = 0u; j < batchCount; ++j) {
+                int kind = sLightKind[j];
+                if (kind < 0) continue;
+
+                uint lightIndex = batchBase + j;
+                // Directional and unlimited-range lights always intersect.
+                // Keep counting after the bounded list fills so readers can
+                // fall back to the full span without losing contributors.
+                if (kind == 0) {
+                    if (visibleCount < MAX_LIGHTS_PER_CLUSTER)
+                        visibleLights[visibleCount] = lightIndex;
+                    ++visibleCount;
+                } else {
+                    vec4 posRadius = sLightViewPosRadius[j];
+                    vec3 viewPos = posRadius.xyz;
+                    float radius = posRadius.w;
+
+                    if (radius > 0.0) {
+                        if (!testSphereZSlice(viewPos.z, radius, minXYZ.z, maxXYZ.z)) {
+                            continue;
+                        }
+                        if (!testSphereAABB(viewPos, radius, minXYZ, maxXYZ)) {
+                            continue;
+                        }
+                        if (kind == 2) {
+                            vec4 spotDirCos = sLightSpotDirCosOuter[j];
+                            float cosOuter = spotDirCos.w;
+                            if (cosOuter > 0.0 && cosOuter < 1.0) {
+                                if (!testSphereSpotCone(clusterCenter, clusterRadius, viewPos, spotDirCos.xyz, cosOuter)) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if (visibleCount < MAX_LIGHTS_PER_CLUSTER)
+                        visibleLights[visibleCount] = lightIndex;
+                    ++visibleCount;
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Aggregate per-cluster light counts in shared memory first so each 144-thread
+    // Z-slice workgroup issues at most ONE global atomicAdd on globalIndexCount
+    // (and zero global atomics when the slice has no active lights).
+    if (localIdx == 0u) {
+        s_wgTotalLightCount = 0u;
+        s_wgGlobalBaseOffset = 0u;
+    }
+    barrier();
+
+    // Overflowing clusters do not consume list space: readers walk the span.
+    uint storedCount = clusterRequiresDirectLightSpan(visibleCount) ? 0u : visibleCount;
+    uint wgLocalOffset = 0u;
+    if (validCluster && storedCount > 0u) {
+        if (visibleCount > 0u) {
+            wgLocalOffset = atomicAdd(s_wgTotalLightCount, storedCount);
+        }
+    }
+    barrier();
+
+    if (localIdx == 0u && s_wgTotalLightCount > 0u) {
+        s_wgGlobalBaseOffset = atomicAdd(outIndices.globalIndexCount, s_wgTotalLightCount);
+    }
+    barrier();
+
+    if (validCluster) {
+        uint offset = (storedCount > 0u) ? (s_wgGlobalBaseOffset + wgLocalOffset) : 0u;
+        uint publishedCount = visibleCount;
+        // Allocation cannot exhaust with one <=128 list per cluster, but if
+        // that invariant is ever broken, preserve correctness via direct walk.
+        if (storedCount > 0u && (offset >= MAX_GLOBAL_INDICES ||
+                                 storedCount > MAX_GLOBAL_INDICES - offset)) {
+            offset = 0u;
+            storedCount = 0u;
+            publishedCount = kClusterLightListAllocationFailure;
+        }
+        for (uint i = 0u; i < storedCount; ++i) {
+            outIndices.indices[offset + i] = visibleLights[i];
+        }
+
+        clusters[clusterIdx].offset = offset;
+        clusters[clusterIdx].count = publishedCount;
+    }
+}

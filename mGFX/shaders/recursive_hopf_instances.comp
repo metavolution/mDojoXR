@@ -1,0 +1,86 @@
+#version 460
+
+layout(local_size_x = 64) in;
+
+// Published v1 RecursiveHopfGrammarGpu, with presentation settings bound separately.
+// A uvec4 word is 16 bytes: header=4, recipe=4, circles=16*4,
+// children=128*6. No domain equation/phase is re-evaluated in this shader.
+layout(std430, set = 0, binding = 0) readonly buffer Source { uvec4 words[]; } source;
+struct InstanceData {
+    mat4 model;
+    vec4 baseColorTint;
+    vec4 pbrOverride;
+    vec4 velocity;
+};
+layout(std430, set = 0, binding = 1) readonly buffer Settings { vec4 values[]; } settings;
+layout(std430, set = 0, binding = 2) writeonly buffer Output { InstanceData instances[]; } outputData;
+layout(push_constant) uniform Level {
+    uint depth;
+    uint levelStart;
+    uint instanceCount;
+    uint outputOffset;
+    uint colorMaxDepth;
+    uint reserved0;
+    uint reserved1;
+    uint reserved2;
+} pc;
+
+const uint CIRCLES = 8u;
+const uint CHILDREN = 72u;
+
+vec4 word(uint i) { return uintBitsToFloat(source.words[i]); }
+vec3 toEngine(vec3 p) { return vec3(p.x, p.z, -p.y); }
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.instanceCount) return;
+    uint circleCount = source.words[0].w;
+    uint branching = source.words[1].x;
+    uint m = source.words[4].z;
+    uint node = id / circleCount;
+    uint circle = id % circleCount;
+
+    // Breadth-first node IDs are represented by base-B child digits within a
+    // level. The CPU supplies only depth/counts; all map composition stays here.
+    uint path[8];
+    for (uint i = 0u; i < pc.depth; ++i) {
+        path[pc.depth - 1u - i] = node % branching;
+        node /= branching;
+    }
+    vec3 position = vec3(0.0);
+    mat3 basis = mat3(1.0);
+    float scale = 1.0;
+    for (uint i = 0u; i < pc.depth; ++i) {
+        uint base = CHILDREN + path[i] * 6u;
+        vec4 translationScale = word(base);
+        position += scale * basis * translationScale.xyz;
+        scale *= translationScale.w;
+        basis = basis * mat3(word(base + 1u).xyz, word(base + 2u).xyz, word(base + 3u).xyz);
+    }
+    uint root = CIRCLES + circle * 4u;
+    vec3 center = position + scale * basis * word(root).xyz;
+    vec3 e1 = basis * word(root + 1u).xyz;
+    vec3 e2 = basis * word(root + 2u).xyz;
+    vec3 normal = basis * word(root + 3u).xyz;
+    // Match circleModelMatrix exactly: X,Y,Z -> e2,normal,e1 is a
+    // positive-determinant cyclic permutation, followed by math Z-up -> Y-up.
+    mat4 model = mat4(vec4(scale * toEngine(e2), 0.0),
+                      vec4(scale * toEngine(normal), 0.0),
+                      vec4(scale * toEngine(e1), 0.0), vec4(toEngine(center), 1.0));
+    mat4 rootTransform = mat4(settings.values[0], settings.values[1],
+                              settings.values[2], settings.values[3]);
+    bool plus = circle < m;
+    uint fiber = plus ? circle : circle - m;
+    float depthFraction = float(pc.depth) / float(pc.colorMaxDepth);
+    vec3 primary = settings.values[plus ? 4u : 6u].xyz;
+    vec3 deep = settings.values[plus ? 5u : 7u].xyz;
+    vec4 pbr = settings.values[8];
+    float harmonic = 0.88 + 0.12 * cos(6.28318530718 * float(fiber) / float(m));
+    InstanceData instance;
+    instance.model = rootTransform * model;
+    instance.baseColorTint = vec4(mix(primary, deep, depthFraction) * harmonic, 1.0);
+    instance.pbrOverride = vec4(pbr.x, clamp(pbr.y + 0.04 * depthFraction, 0.05, 0.95),
+                                0.0, pbr.z + depthFraction * pbr.w);
+    instance.velocity = vec4(0.0);
+    outputData.instances[pc.outputOffset + id] = instance;
+}

@@ -1,0 +1,27 @@
+{
+  "intent": "isolated room-only derivative; accepted producers unchanged",
+  "sources": {
+    "src/render/DojoRoomShell.cpp": "bac7be8cac378e9e5f06b34d7f172f05284cdb1c5fdf7bb549e9032804b79a5b",
+    "src/render/DojoRoomShell.h": "3f636f9c0491701e2620cd30e2d057116661571dbc72798a10b35519f36e4876",
+    "src/render/DojoSceneLayout.h": "45fa5eac9d25b3045a05e61504c56bab64806ade095594b0a4303b65abe0217a",
+    "mGFX/demo/engine_minimal/main.cpp": "defa997656973f2f4ac21a044501c1793601b59c67f7793b87f16f557acb7b4e",
+    "mGFX/include/mgfx/Engine.h": "e87fc08aed80624a2713abf5017a6edeabf7add0f4f3adb7053c978446d8953c",
+    "mGFX/include/mgfx/vk/Mesh.h": "0288680e3483cfdc96a53ad2afeeeea89a8ed5bfcc6bcfbedf739f15a020ea0b",
+    "mGFX/src/vk/Mesh.cpp": "46c31fe247cfd227befeb2580c689c28d7856d45fc9c879e9ab69268fffd61fd",
+    "mGFX/include/mgfx/Version.h": "dc713ba33312dd99bb7f11db0ec8c7076b426e3547e0e6ee97cb758d25599f36"
+  },
+  "application_sources": [
+    "src/main.cpp",
+    "src/room.h"
+  ],
+  "renderer_source_in_archive": false,
+  "other_product_sources_needed": false,
+  "application_file_sha256": {
+    "CMakeLists.txt": "eaad7b00cd691b745800c94851e34352de19e12d2207474fd11cc352d3506f59",
+    "README.md": "9cff784c91141200a6b814b9c0d7db5e417fad2d34a37ad4b0c97663448d5e47",
+    "build.sh": "2c45f8bdcb45ba806953be78f7857a38ad06d35173e0d1491a48dc0072726ed6",
+    "run.sh": "dd85ccd37c2128e947328b63d2a8c638d15e01f1afd8705535fd9168451ddc09",
+    "src/main.cpp": "d904ff2628459588627dec7983b42f83ae4a9443ebbae47d515c9189d79dc7dd",
+    "src/room.h": "b6991ebd42165a89e9d695e58a1a08e5ea3f3f261ab86971cce3e14ad30788b9"
+  }
+}

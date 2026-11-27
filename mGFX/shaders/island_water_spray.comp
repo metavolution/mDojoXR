@@ -1,0 +1,52 @@
+#version 460
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Hydro { uint hydro[]; };
+layout(std430,set=0,binding=1) readonly buffer Bed { uint bed[]; };
+struct Instance { mat4 model; vec4 color; vec4 pbr; vec4 velocity; };
+layout(std430,set=0,binding=2) writeonly buffer Output { Instance instances[]; };
+layout(push_constant) uniform Push {
+    uint nx,nz,hydroOffset,bedOffset;
+    float centerX,centerZ,width,lengthM;
+    uint count; float phase; uint seed,padding;
+} pc;
+uint hash(uint x) { x^=x>>16; x*=0x7feb352du; x^=x>>15; x*=0x846ca68bu; return x^(x>>16); }
+float unit(uint x) { return float(hash(x)>>8)*(1.0/16777216.0); }
+vec4 state(uint i) { uint o=pc.hydroOffset+i*4u; return vec4(uintBitsToFloat(hydro[o]),uintBitsToFloat(hydro[o+1]),uintBitsToFloat(hydro[o+2]),uintBitsToFloat(hydro[o+3])); }
+float impact(uint i) {
+    vec4 q=state(i);
+    if(any(isnan(q)) || any(isinf(q)) || q.x<0.002 || q.x>2.0 || q.w<0.12) return 0.0;
+    vec2 velocity=q.yz/q.x;
+    float speed=length(velocity); if(speed<0.45 || speed>100.0)return 0.0;
+    uint x=i%pc.nx,z=i/pc.nx;
+    uint l=z*pc.nx+(x>0u?x-1u:x),r=z*pc.nx+min(x+1u,pc.nx-1u);
+    uint a=(z>0u?z-1u:z)*pc.nx+x,b=min(z+1u,pc.nz-1u)*pc.nx+x;
+    vec4 ql=state(l),qr=state(r),qa=state(a),qb=state(b);
+    float divergence=(qr.y/max(qr.x,.002)-ql.y/max(ql.x,.002))/(2.0*pc.width/float(pc.nx))+
+                     (qb.z/max(qb.x,.002)-qa.z/max(qa.x,.002))/(2.0*pc.lengthM/float(pc.nz));
+    // A tangential shoreline current is not an impact. Require motion toward
+    // the dry neighbour, or compressive wet flow, before emitting droplets.
+    bool shore=(ql.x<.004 && velocity.x<-.3) || (qr.x<.004 && velocity.x>.3) ||
+               (qa.x<.004 && velocity.y<-.3) || (qb.x<.004 && velocity.y>.3);
+    return (shore || divergence<-.25) ? clamp(q.w,0.0,1.0)*speed : 0.0;
+}
+void main() {
+    uint id=gl_GlobalInvocationID.x; if(id>=pc.count)return;
+    uint cell=0u;float score=0.0;
+    // Fixed spatial candidates keep work bounded and do not follow the camera.
+    for(uint j=0u;j<16u;++j) {
+        uint candidate=hash(pc.seed+id*977u+j*7919u)%(pc.nx*pc.nz);
+        float value=impact(candidate);if(value>score){cell=candidate;score=value;}
+    }
+    vec4 q=state(cell);float age=fract(pc.phase+unit(id+pc.seed))*.55;
+    vec2 velocity=q.yz/max(q.x,.002);
+    vec2 local=(vec2(cell%pc.nx,cell/pc.nx)+.5)/vec2(pc.nx,pc.nz)-.5;
+    float ground=uintBitsToFloat(bed[pc.bedOffset+cell]);
+    vec3 initial=vec3(pc.centerX+local.x*pc.width,ground+q.x,pc.centerZ+local.y*pc.lengthM);
+    vec3 launch=vec3(velocity.x*.4,1.0+min(score,4.0)*.35,velocity.y*.4);
+    vec3 p=initial+launch*age+vec3(0,-4.905*age*age,0);
+    float radius=.008+.014*unit(id*31u+pc.seed);
+    if(score<=0.0 || p.y<initial.y || any(isnan(p)) || any(isinf(p))) {radius=0.0;p=vec3(pc.centerX,0,pc.centerZ);}
+    mat4 model=mat4(1.0); model[0].x=radius;model[1].y=radius*1.6;model[2].z=radius;model[3]=vec4(p,1);
+    instances[id].model=model;instances[id].color=vec4(.88,.94,.98,1);
+    instances[id].pbr=vec4(0,.18,0,0);instances[id].velocity=vec4(launch,0);
+}

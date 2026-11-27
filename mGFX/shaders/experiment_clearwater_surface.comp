@@ -1,0 +1,256 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// The source is the already-acquired external experiment bundle. Reading it as
+// uint words keeps this presentation shader independent of std430 struct
+// padding and lets one descriptor expose multiple typed publication regions.
+layout(std430, set = 0, binding = 0) readonly buffer RoomBundle {
+    uint sourceWords[];
+};
+
+// Canonical mgfx::vk::Vertex is 96 bytes = 24 uint words. We write by exact
+// ABI word offset because GLSL vec3 std430 alignment does not match the C++
+// packed vec3 offsets used by the vertex-input contract.
+layout(std430, set = 0, binding = 1) writeonly buffer VertexOutput {
+    uint vertexWords[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint surfaceAxis;
+    uint spectrumAxis;
+    uint rippleAxis;
+    uint spectralWordOffset;
+
+    uint rippleWordOffset;
+    float surfaceSizeMeters;
+    float rippleStrength;
+    float choppiness;
+
+    float cascadeLength0;
+    float cascadeLength1;
+    float cascadeLength2;
+    float heightScale;
+
+    float normalStepMeters;
+    float colorExposure;
+    uint padding0;
+    uint padding1;
+} pc;
+
+float cascade_length(uint cascade) {
+    return cascade == 0u ? pc.cascadeLength0
+         : (cascade == 1u ? pc.cascadeLength1 : pc.cascadeLength2);
+}
+
+int wrap_index(int value, uint axis) {
+    int m = value % int(axis);
+    return m < 0 ? m + int(axis) : m;
+}
+
+float spectral_at(uint cascade, int x, int y) {
+    const uint n = pc.spectrumAxis;
+    const uint plane = n * n;
+    const uint ix = uint(wrap_index(x, n));
+    const uint iy = uint(wrap_index(y, n));
+    const uint word = pc.spectralWordOffset + cascade * plane + iy * n + ix;
+    return uintBitsToFloat(sourceWords[word]);
+}
+
+vec4 cubic_bspline_weights(float t) {
+    const float invt = 1.0 - t;
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    return vec4(
+        (invt * invt * invt) * (1.0 / 6.0),
+        (3.0 * t3 - 6.0 * t2 + 4.0) * (1.0 / 6.0),
+        (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * (1.0 / 6.0),
+        t3 * (1.0 / 6.0));
+}
+
+float sample_spectral(uint cascade, vec2 worldXZ) {
+    const float lengthM = cascade_length(cascade);
+    const vec2 texel = fract(worldXZ / lengthM + 0.5) * float(pc.spectrumAxis);
+    const ivec2 base = ivec2(floor(texel));
+    const vec2 f = fract(texel);
+    const vec4 wx = cubic_bspline_weights(f.x);
+    const vec4 wy = cubic_bspline_weights(f.y);
+    float accum = 0.0;
+    for (int dy = -1; dy <= 2; ++dy) {
+        float row = 0.0;
+        for (int dx = -1; dx <= 2; ++dx) {
+            row += wx[dx + 1] * spectral_at(cascade, base.x + dx, base.y + dy);
+        }
+        accum += wy[dy + 1] * row;
+    }
+    return accum;
+}
+
+float ripple_at(int x, int y) {
+    const uint n = pc.rippleAxis;
+    x = clamp(x, 0, int(n) - 1);
+    y = clamp(y, 0, int(n) - 1);
+    const uint cell = uint(y) * n + uint(x);
+    return uintBitsToFloat(sourceWords[pc.rippleWordOffset + cell * 2u]);
+}
+
+float sample_ripple(vec2 worldXZ) {
+    const vec2 uv = fract(worldXZ * 0.045 + 0.5);
+    const vec2 texel = uv * float(pc.rippleAxis - 1u);
+    const ivec2 base = ivec2(floor(texel));
+    const vec2 f = fract(texel);
+    const vec4 wx = cubic_bspline_weights(f.x);
+    const vec4 wy = cubic_bspline_weights(f.y);
+    float accum = 0.0;
+    for (int dy = -1; dy <= 2; ++dy) {
+        float row = 0.0;
+        for (int dx = -1; dx <= 2; ++dx) {
+            row += wx[dx + 1] * ripple_at(base.x + dx, base.y + dy);
+        }
+        accum += wy[dy + 1] * row;
+    }
+    return accum;
+}
+
+float surface_height(vec2 worldXZ) {
+    float h = sample_spectral(0u, worldXZ);
+    h += sample_spectral(1u, worldXZ) * 0.72;
+    h += sample_spectral(2u, worldXZ) * 0.48;
+    h += sample_ripple(worldXZ) * pc.rippleStrength;
+    return h * pc.heightScale;
+}
+
+// Mirrors epi_sculpt::oceanBathymetryHeight in ExperimentGpuDerivationExecutor.h
+float ocean_bathymetry_height(vec2 worldXZ, float halfSize) {
+    const float safeHalf = max(halfSize, 4.0);
+    const vec2 n = worldXZ / safeHalf;
+    const float r2 = dot(n, n);
+    const float shelf = -1.28 + 0.82 * clamp(r2 * 0.85, 0.0, 1.0);
+    const float shoalDiff = r2 - 0.72;
+    const float shoalRing = 0.24 * exp(-14.0 * shoalDiff * shoalDiff);
+    const float dunes = 0.14 * sin(worldXZ.x * 0.72 + 0.35 * sin(worldXZ.y * 0.48))
+                      + 0.055 * cos(worldXZ.y * 1.65 - worldXZ.x * 0.55);
+    return shelf + shoalRing + dunes;
+}
+
+float eval_caustic_focus(float hx, float hz, float laplacian, float waterDepth) {
+    const float safeDepth = max(waterDepth, 0.02);
+    const float lensConvergence = clamp(-laplacian * safeDepth * 0.38, -0.65, 0.82);
+    const float invJacobian = 1.0 / max(1.0 - lensConvergence, 0.22);
+    const float slopeEnergy = sqrt(hx * hx + hz * hz);
+    const float rawFocus = max(invJacobian - 1.0, 0.0)
+                         + slopeEnergy * 0.45 * clamp(-laplacian * 0.12, 0.0, 1.0);
+    return clamp(rawFocus * exp(-1.15 * safeDepth), 0.0, 1.5);
+}
+
+float eval_shoreline_foam(float waterDepth, float slope2, float crestCurvature) {
+    const float proximity = clamp(1.0 - waterDepth / 0.38, 0.0, 1.0);
+    const float smoothProx = proximity * proximity * (3.0 - 2.0 * proximity);
+    const float agitation = clamp(0.45 + 1.6 * sqrt(max(slope2, 0.0)) + 0.55 * crestCurvature, 0.35, 1.35);
+    return clamp(smoothProx * agitation, 0.0, 1.0);
+}
+
+void store_float(uint base, uint word, float value) {
+    vertexWords[base + word] = floatBitsToUint(value);
+}
+
+void store_vec3(uint base, uint word, vec3 value) {
+    store_float(base, word + 0u, value.x);
+    store_float(base, word + 1u, value.y);
+    store_float(base, word + 2u, value.z);
+}
+
+void store_vec4(uint base, uint word, vec4 value) {
+    store_float(base, word + 0u, value.x);
+    store_float(base, word + 1u, value.y);
+    store_float(base, word + 2u, value.z);
+    store_float(base, word + 3u, value.w);
+}
+
+vec3 safe_surface_normalize(vec3 value, vec3 fallback) {
+    float lengthSquared = dot(value, value);
+    return lengthSquared > 1e-12 && !isnan(lengthSquared) && !isinf(lengthSquared)
+        ? value * inversesqrt(lengthSquared) : fallback;
+}
+
+void main() {
+    const uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= pc.surfaceAxis || id.y >= pc.surfaceAxis) return;
+
+    const float denom = float(max(pc.surfaceAxis - 1u, 1u));
+    const vec2 uv = vec2(id) / denom;
+    const vec2 worldXZ = (uv - 0.5) * pc.surfaceSizeMeters;
+    const float stepM = max(pc.normalStepMeters, 0.001);
+
+    const float h = surface_height(worldXZ);
+    const float hXp = surface_height(worldXZ + vec2(stepM, 0.0));
+    const float hXm = surface_height(worldXZ - vec2(stepM, 0.0));
+    const float hZp = surface_height(worldXZ + vec2(0.0, stepM));
+    const float hZm = surface_height(worldXZ - vec2(0.0, stepM));
+    const float hXpZp = surface_height(worldXZ + vec2(stepM, stepM));
+    const float hXpZm = surface_height(worldXZ + vec2(stepM, -stepM));
+    const float hXmZp = surface_height(worldXZ + vec2(-stepM, stepM));
+    const float hXmZm = surface_height(worldXZ - vec2(stepM, stepM));
+    const float hx = (hXp - hXm) / (2.0 * stepM);
+    const float hz = (hZp - hZm) / (2.0 * stepM);
+
+    // Second-order curvature & wave-folding Jacobian determinant (WaterCuda / ClearWater6.1)
+    const float hxx = (hXp - 2.0 * h + hXm) / (stepM * stepM);
+    const float hzz = (hZp - 2.0 * h + hZm) / (stepM * stepM);
+    const float hxz = (hXpZp - hXpZm - hXmZp + hXmZm) / (4.0 * stepM * stepM);
+    const float laplacian = hxx + hzz;
+    const float chopDispScale = 0.22 * pc.choppiness;
+    const vec2 horizontalDisp = vec2(-hx, -hz) * chopDispScale;
+    const vec2 displacedXZ = worldXZ + horizontalDisp;
+    const float crossTerm = chopDispScale * hxz;
+    const float rawJacobian = (1.0 - chopDispScale * hxx) * (1.0 - chopDispScale * hzz)
+        - crossTerm * crossTerm;
+    const float jacobian = isnan(rawJacobian) || isinf(rawJacobian) ? 1.0 : rawJacobian;
+    const float foldFoam = clamp((0.72 - jacobian) * 1.85, 0.0, 1.0);
+    const float crestCurvature = clamp(-laplacian * 0.14, 0.0, 1.0);
+
+    // 3D bathymetry coupling: local water column depth, caustic focus & shoal foam
+    const float bathyHalfSize = max(pc.surfaceSizeMeters * 0.54, 4.0);
+    const float bathyY = ocean_bathymetry_height(displacedXZ, bathyHalfSize);
+    const float waterDepth = max(h - bathyY, 0.02);
+    const float shallowFactor = exp(-1.35 * waterDepth);
+    const float causticFocus = eval_caustic_focus(hx, hz, laplacian, waterDepth);
+    const float shoreFoam = eval_shoreline_foam(waterDepth, hx * hx + hz * hz, crestCurvature);
+
+    // Differentiate the displayed displaced surface p=(x-c*hx,h,z-c*hz).
+    const vec3 px = vec3(1.0 - chopDispScale * hxx, hx, -crossTerm);
+    const vec3 pz = vec3(-crossTerm, hz, 1.0 - chopDispScale * hzz);
+    const vec3 fallbackNormal = safe_surface_normalize(vec3(-hx, 1.0, -hz), vec3(0.0, 1.0, 0.0));
+    const vec3 normal = safe_surface_normalize(cross(pz, px), fallbackNormal);
+    const vec3 tangent3 = safe_surface_normalize(px, vec3(1.0, 0.0, 0.0));
+    const float crest = clamp(0.5 + h * pc.colorExposure, 0.0, 1.0);
+    const float foamMask = clamp(max(max(foldFoam, crestCurvature * crest), shoreFoam * 0.92), 0.0, 1.0);
+    const vec3 troughDeep = vec3(0.05, 0.31, 0.50);
+    const vec3 crestSubsurface = vec3(0.20, 0.74, 0.84);
+    const vec3 shallowTurquoise = vec3(0.18, 0.68, 0.66);
+    const vec3 causticTint = vec3(0.32, 0.88, 0.92);
+    const vec3 whitecapFoam = vec3(0.95, 0.98, 1.0);
+    vec3 waterBody = mix(troughDeep, crestSubsurface, crest);
+    waterBody = mix(waterBody, shallowTurquoise, shallowFactor * 0.42);
+    waterBody += causticTint * (causticFocus * 0.24);
+    const vec3 color = mix(waterBody, whitecapFoam, foamMask * (0.35 + 0.65 * foamMask));
+    const float transmittanceAlpha = clamp(1.0 - foamMask * 0.78, 0.18, 1.0);
+
+    const uint vertexIndex = id.y * pc.surfaceAxis + id.x;
+    const uint base = vertexIndex * 24u;
+
+    // Canonical mgfx::vk::Vertex offsets in 32-bit words:
+    // position 0, normal 3, uv 6, color 8, tangent 12,
+    // joints 16, weights 20.
+    store_vec3(base, 0u, vec3(displacedXZ.x, h, displacedXZ.y));
+    store_vec3(base, 3u, normal);
+    store_float(base, 6u, uv.x);
+    store_float(base, 7u, uv.y);
+    store_vec4(base, 8u, vec4(color, transmittanceAlpha));
+    store_vec4(base, 12u, vec4(tangent3, 1.0));
+    vertexWords[base + 16u] = 0u;
+    vertexWords[base + 17u] = 0u;
+    vertexWords[base + 18u] = 0u;
+    vertexWords[base + 19u] = 0u;
+    store_vec4(base, 20u, vec4(0.0));
+}

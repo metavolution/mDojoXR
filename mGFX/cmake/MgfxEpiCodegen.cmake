@@ -1,0 +1,23 @@
+# One executable owns epiC generation; CPU/OpenCL and Vulkan keep distinct
+# output transactions. Enabling both routes must not compile two generators.
+include_guard(GLOBAL)
+
+function(mgfx_require_epi_codegen epi_root out_target)
+    get_filename_component(epi_root "${epi_root}" ABSOLUTE)
+    set(generator mgfx_epi_codegen)
+    if(TARGET ${generator})
+        get_target_property(existing_root ${generator} MGFX_EPI_SOURCE_ROOT)
+        if(NOT "${existing_root}" STREQUAL "${epi_root}")
+            message(FATAL_ERROR "epiC generator already belongs to ${existing_root}, requested ${epi_root}")
+        endif()
+    else()
+        if(NOT EXISTS "${epi_root}/tools/codegen_runtime.cpp")
+            message(FATAL_ERROR "Missing epiC generator: ${epi_root}/tools/codegen_runtime.cpp")
+        endif()
+        add_executable(${generator} EXCLUDE_FROM_ALL "${epi_root}/tools/codegen_runtime.cpp")
+        target_include_directories(${generator} PRIVATE "${epi_root}/src")
+        target_compile_features(${generator} PRIVATE cxx_std_20)
+        set_target_properties(${generator} PROPERTIES MGFX_EPI_SOURCE_ROOT "${epi_root}")
+    endif()
+    set(${out_target} "${generator}" PARENT_SCOPE)
+endfunction()

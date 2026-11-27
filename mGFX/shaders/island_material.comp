@@ -1,0 +1,303 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lib/island_grass_morphology.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(set=0,binding=0,std430) buffer Pixels { uint data[]; } pixels;
+layout(push_constant) uniform Params {
+    uint size; uint seed; uint family; float tileMeters; float grainMeters; float hue;
+    uint chainPixels; uint previousOffset; uint currentOffset; uint baseLevel;
+    uint operation; uint baseExtent; uint generatorVersion;
+    float brickAspect; float petrify; float corrosion; float damageUvX; float damageUvY; float wetness;
+} pc;
+shared uint coverageThreshold;
+shared uint localHistogram[256];
+uint hash2(uvec2 p) {
+    uint h=p.x*0x8da6b343u ^ p.y*0xd8163841u ^ pc.seed;
+    h ^= h>>16; h*=0x7feb352du; h ^= h>>15; h*=0x846ca68bu; return h^(h>>16);
+}
+float periodicNoise(vec2 uv,int period) {
+    period=clamp(period,1,512);
+    vec2 p=fract(uv)*float(period); ivec2 i=ivec2(floor(p)); vec2 f=fract(p); f=f*f*(3.0-2.0*f);
+    ivec2 a=(i+ivec2(period))%period, b=(a+1)%period;
+    float n00=float(hash2(uvec2(a))&65535u)/65535.0;
+    float n10=float(hash2(uvec2(b.x,a.y))&65535u)/65535.0;
+    float n01=float(hash2(uvec2(a.x,b.y))&65535u)/65535.0;
+    float n11=float(hash2(uvec2(b))&65535u)/65535.0;
+    return mix(mix(n00,n10,f.x),mix(n01,n11,f.x),f.y);
+}
+float noiseAt(vec2 uv) {
+    return periodicNoise(uv,int(round(pc.tileMeters/pc.grainMeters)));
+}
+vec3 hueColor(float h) {
+    return clamp(abs(mod(h*6.0+vec3(0,4,2),6.0)-3.0)-1.0,0.0,1.0);
+}
+void brickCell(vec2 uv, out float mortarMask, out float brickVar) {
+    int rows = clamp(int(round(pc.tileMeters / max(pc.grainMeters * 1.5, 0.05))) * 2, 2, 64);
+    int cols = clamp(int(round(float(rows) / clamp(pc.brickAspect, 0.5, 8.0))), 1, 64);
+    vec2 scaled = vec2(fract(uv.x) * float(cols), fract(uv.y) * float(rows));
+    int rowIdx = int(floor(scaled.y)) % rows;
+    float stagger = float(rowIdx & 1) * 0.5;
+    float bx = scaled.x + stagger;
+    int colIdx = int(floor(bx)) % cols;
+    vec2 cellUv = fract(vec2(bx, scaled.y));
+    float warp = (periodicNoise(uv, 8) - 0.5) * 0.035;
+    vec2 edgeDist = min(cellUv, 1.0 - cellUv) + warp;
+    float halfMortarX = clamp(0.055 / clamp(pc.brickAspect, 0.5, 4.0), 0.018, 0.12);
+    float halfMortarY = 0.055;
+    float mx = smoothstep(halfMortarX * 0.65, halfMortarX * 1.35, edgeDist.x);
+    float my = smoothstep(halfMortarY * 0.65, halfMortarY * 1.35, edgeDist.y);
+    mortarMask = 1.0 - mx * my;
+    brickVar = float(hash2(uvec2(uint(colIdx), uint(rowIdx))) & 65535u) / 65535.0;
+}
+void petrifyMasks(vec2 uv, float n, out float stoneMask, out float stoneRim) {
+    if (pc.petrify <= 0.0) { stoneMask = 0.0; stoneRim = 0.0; return; }
+    if (pc.petrify >= 1.0) { stoneMask = 1.0; stoneRim = 0.0; return; }
+    float wave = 0.55 * periodicNoise(uv, 3) + 0.30 * periodicNoise(uv * 2.0, 6) + 0.15 * n;
+    float threshold = mix(1.12, -0.12, clamp(pc.petrify, 0.0, 1.0));
+    stoneMask = smoothstep(threshold - 0.09, threshold + 0.09, wave);
+    stoneRim = clamp(4.0 * stoneMask * (1.0 - stoneMask), 0.0, 1.0);
+}
+void corrosionMasks(vec2 uv, float n, float fine, out float acidMask, out float acidRim) {
+    if (pc.corrosion <= 0.0) { acidMask = 0.0; acidRim = 0.0; return; }
+    vec2 delta = fract(uv - vec2(pc.damageUvX, pc.damageUvY) + 0.5) - 0.5;
+    float dist = length(delta) - (periodicNoise(uv, 5) - 0.5) * 0.18 - (n - 0.5) * 0.08;
+    float radius = clamp(pc.corrosion, 0.0, 1.0) * 0.78;
+    acidMask = 1.0 - smoothstep(radius - 0.07, radius + 0.05, dist);
+    acidRim = clamp(smoothstep(radius - 0.11, radius - 0.01, dist) * acidMask * (0.65 + 0.35 * fine), 0.0, 1.0);
+}
+float baseStructureAt(vec2 uv, float n, float fine) {
+    // Every family's latent height drives pigment, normal and roughness.
+    // Integer-frequency periodic motifs keep tile seams and resolution stable.
+    // Sand keeps a weak coherent ripple, broken up by a periodic seeded field.
+    if(pc.family==1u) {
+        float coarse=periodicNoise(uv,4);
+        return .35*n+.12*fine+.035*(.55+.45*coarse)*
+            sin(6.2831853*(uv.y*12.0+.15*sin(uv.x*6.2831853)+.12*coarse));
+    }
+    if(pc.family==2u) {
+        float vein=abs(sin(6.2831853*(uv.x*3.0+uv.y*2.0+.2*n)));
+        return .6*n+.2*fine-.35*exp(-vein*35.0);
+    }
+    // Ground vegetation uses isotropic seeded clumps, avoiding the former
+    // 24 parallel bands across every four-metre tile.
+    if(pc.family==3u) return .45*n+.10*fine+.15*periodicNoise(uv,4);
+    if(pc.family==4u) return .5*n+.25*cos(6.2831853*(uv.x*18.0+.2*sin(uv.y*6.2831853*2.0)))+.1*fine;
+    if(pc.family==5u || pc.family==6u) return .35*n+.12*fine+.08*cos(uv.x*6.2831853*32.0);
+    if(pc.family==7u) {
+        float mortarMask, brickVar;
+        brickCell(uv, mortarMask, brickVar);
+        float brickFace = 0.58 + 0.16 * (brickVar - 0.5) + 0.18 * n + 0.08 * fine;
+        float mortarGroove = 0.18 + 0.14 * fine;
+        return mix(brickFace, mortarGroove, mortarMask);
+    }
+    return .7*n+.2*fine;
+}
+float structureAt(vec2 uv) {
+    float n=noiseAt(uv), fine=noiseAt(uv*4.0);
+    float h=baseStructureAt(uv, n, fine);
+    if(pc.family!=5u && pc.family!=6u) {
+        if(pc.petrify>0.0) {
+            float stoneMask, stoneRim;
+            petrifyMasks(uv, n, stoneMask, stoneRim);
+            float vein=abs(sin(6.2831853*(uv.x*3.0+uv.y*2.0+.2*n)));
+            float stoneH=.6*n+.2*fine-.35*exp(-vein*35.0);
+            h=mix(h, stoneH, stoneMask) + 0.08 * stoneRim * fine;
+        }
+        if(pc.corrosion>0.0) {
+            float acidMask, acidRim;
+            corrosionMasks(uv, n, fine, acidMask, acidRim);
+            float pit = 0.12 * fine + 0.08 * sin(6.2831853 * uv.x * 24.0) * cos(6.2831853 * uv.y * 24.0);
+            h = mix(h, pit, acidMask) + 0.11 * acidRim;
+        }
+    }
+    return h;
+}
+// Morphology contract mirrored in IslandGeometryLibrary.cpp: both the near
+// ribbons and crossed cards use these seven normalized blade descriptions.
+float foliageShape(vec2 uv) {
+    const float heights[7]=float[7](ISLAND_GRASS_HEIGHTS);
+    const float lean[7]=float[7](ISLAND_GRASS_LEAN);
+    const float roots[7]=float[7](ISLAND_GRASS_ROOTS);
+    const float bankHeights[7]=float[7](ISLAND_BANK_GRASS_HEIGHTS);
+    const float bankLean[7]=float[7](ISLAND_BANK_GRASS_LEAN);
+    const float bankRoots[7]=float[7](ISLAND_BANK_GRASS_ROOTS);
+    bool bank=pc.family==6u;
+    float rootWidth=bank ? ISLAND_BANK_GRASS_ROOT_WIDTH : ISLAND_GRASS_ROOT_WIDTH;
+    float tipWidth=bank ? ISLAND_BANK_GRASS_TIP_WIDTH : ISLAND_GRASS_TIP_WIDTH;
+    float covered=0.0;
+    for(int i=0;i<7;++i) {
+        float t=uv.y/(bank ? bankHeights[i] : heights[i]);
+        float center=.5+(bank ? bankRoots[i] : roots[i])+(bank ? bankLean[i] : lean[i])*t*t;
+        float width=mix(rootWidth,tipWidth,clamp(t,0.0,1.0));
+        if(t>=0.0 && t<=1.0 && abs(uv.x-center)<=width) covered=1.0;
+    }
+    return covered;
+}
+float foliageCoverage(uvec2 xy,uint size) {
+    // Direct footprint quadrature avoids propagating previous quantization.
+    // A later histogram pass calibrates the 0.5 cutout count per mip.
+    int taps=size<=16u ? 16 : 4;
+    float coverage=0.0;
+    for(int y=0;y<taps;++y) for(int x=0;x<taps;++x) {
+        vec2 uv=(vec2(xy)+(vec2(x,y)+0.5)/float(taps))/float(size);
+        coverage+=foliageShape(uv);
+    }
+    return clamp(coverage/float(taps*taps),0.0,1.0);
+}
+float wetnessTintFactor(float wetness) {
+    return mix(1.0,0.55,wetness);
+}
+float wetnessRoughness(float roughness,float wetness) {
+    return mix(roughness,min(roughness,0.12),wetness);
+}
+// Version 3 retains RMS perceptual roughness for saved recipes. Version 4
+// averages the renderer's bounded alpha^2 proxy (alpha = roughness^2).
+// Neither is an exact mixture of GGX distributions.
+float roughnessMoment(float roughness) {
+    float squared=roughness*roughness;
+    return pc.generatorVersion==4u ? squared*squared : squared;
+}
+float roughnessFromMoment(float moment) {
+    float root=sqrt(clamp(moment,0.0,1.0));
+    return pc.generatorVersion==4u ? sqrt(root) : root;
+}
+void moments(uint i,vec3 n,float roughnessMomentValue) {
+    pixels.data[3u*pc.chainPixels+i]=floatBitsToUint(n.x);
+    pixels.data[4u*pc.chainPixels+i]=floatBitsToUint(n.y);
+    pixels.data[5u*pc.chainPixels+i]=floatBitsToUint(n.z);
+    pixels.data[6u*pc.chainPixels+i]=floatBitsToUint(roughnessMomentValue);
+}
+void main() {
+    uvec2 xy=gl_GlobalInvocationID.xy;
+    uint histogram=7u*pc.chainPixels;
+    if (pc.operation==2u && pc.baseLevel==0u) {
+        // Every workgroup independently derives the same threshold from 256
+        // bins; this avoids a global barrier between threshold selection and
+        // applying it. Ties choose the nearest attainable covered-pixel count.
+        if (gl_LocalInvocationIndex==0u) {
+            uint baseCount=pixels.data[histogram+256u];
+            uint wanted=uint(round(float(baseCount)*float(pc.size*pc.size)/float(pc.baseExtent*pc.baseExtent)));
+            uint accumulated=0u; coverageThreshold=256u;
+            if (wanted>0u) {
+                for(int bin=255;bin>=0;--bin) {
+                    uint next=accumulated+pixels.data[histogram+uint(bin)];
+                    if(next>=wanted) {
+                        coverageThreshold=(wanted-accumulated < next-wanted) ? uint(bin+1) : uint(bin);
+                        break;
+                    }
+                    accumulated=next;
+                }
+            }
+        }
+        barrier();
+        if (xy.x>=pc.size || xy.y>=pc.size) return;
+        uint dst=pc.currentOffset+xy.y*pc.size+xy.x;
+        uint packed=pixels.data[dst], alpha=(packed>>24u)&255u;
+        uint corrected=coverageThreshold>255u ? 0u : (coverageThreshold==0u ? 128u :
+            uint(clamp(round(float(alpha)*128.0/float(coverageThreshold)),0.0,255.0)));
+        pixels.data[dst]=(packed&0x00ffffffu)|(corrected<<24u);
+        return;
+    }
+    if (pc.operation==1u) {
+        // Aggregate within each workgroup to avoid a global atomic per texel,
+        // especially on the large transparent background bin.
+        for(uint bin=gl_LocalInvocationIndex;bin<256u;bin+=64u) localHistogram[bin]=0u;
+        barrier();
+        if (xy.x<pc.size && xy.y<pc.size) {
+            uint dst=pc.currentOffset+xy.y*pc.size+xy.x;
+            uint alpha=(pixels.data[dst]>>24u)&255u;
+            atomicAdd(localHistogram[alpha],1u);
+        }
+        barrier();
+        for(uint bin=gl_LocalInvocationIndex;bin<256u;bin+=64u)
+            if(localHistogram[bin]!=0u) atomicAdd(pixels.data[histogram+bin],localHistogram[bin]);
+        return;
+    }
+    if (xy.x>=pc.size || xy.y>=pc.size) return;
+    uint dst=pc.currentOffset+xy.y*pc.size+xy.x;
+    if (pc.operation==2u) {
+        if (xy.x==0u && xy.y==0u) {
+            uint count=0u;
+            for(uint bin=128u;bin<256u;++bin) count+=pixels.data[histogram+bin];
+            pixels.data[histogram+256u]=count;
+        }
+        return;
+    }
+    if (pc.baseLevel != 0u) {
+        vec2 uv=(vec2(xy)+0.5)/float(pc.size);
+        float n=structureAt(uv);
+        // A fixed physical offset makes both texture extents sample one field.
+        float d=pc.grainMeters/(pc.tileMeters*16.0);
+        float nx=structureAt(uv+vec2(d,0))-structureAt(uv-vec2(d,0));
+        float ny=structureAt(uv+vec2(0,d))-structureAt(uv-vec2(0,d));
+        vec3 normal=normalize(vec3(-nx*0.7,-ny*0.7,1.0));
+        vec3 tint=mix(vec3(0.36),hueColor(pc.hue),0.22);
+        if (pc.family==1u) tint=vec3(0.49,0.41,0.28);
+        if (pc.family==2u) tint=mix(vec3(0.32,0.32,0.29),hueColor(pc.hue)*0.42,0.28);
+        // One linear pigment palette is shared by solid blades and cards.
+        vec3 plantTint=mix(vec3(0.16,0.22,0.09),vec3(0.09,0.09,0.05)+hueColor(pc.hue)*0.22,0.20);
+        if (pc.family==3u) tint=plantTint;
+        if (pc.family==4u) tint=vec3(0.19,0.115,0.06);
+        if (pc.family==5u || pc.family==6u) {
+            // RGB stays green outside the cutout, padding filtering across its edges.
+            tint=plantTint;
+            normal=vec3(0.0,0.0,1.0);
+        }
+        float rough=clamp(0.72+0.15*n,0.04,1.0);
+        if (pc.family==7u) {
+            float mortarMask, brickVar;
+            brickCell(uv, mortarMask, brickVar);
+            vec3 brickTint = mix(vec3(0.46, 0.20, 0.13), hueColor(pc.hue) * 0.55 + vec3(0.18, 0.10, 0.08), 0.34);
+            brickTint *= (0.82 + 0.36 * brickVar);
+            vec3 mortarTint = vec3(0.50, 0.48, 0.44);
+            tint = mix(brickTint, mortarTint, mortarMask);
+            rough = clamp(mix(0.66 + 0.14 * n, 0.90, mortarMask), 0.04, 1.0);
+        }
+        if (pc.family!=5u && pc.family!=6u) {
+            if (pc.petrify>0.0) {
+                float stoneMask, stoneRim;
+                petrifyMasks(uv, n, stoneMask, stoneRim);
+                vec3 stoneTint = mix(vec3(0.32, 0.33, 0.35), vec3(0.58, 0.56, 0.50), stoneRim);
+                tint = mix(tint, stoneTint, clamp(stoneMask + 0.35 * stoneRim, 0.0, 1.0));
+                float stoneRough = clamp(0.78 - 0.18 * stoneRim + 0.10 * n, 0.04, 1.0);
+                rough = mix(rough, stoneRough, stoneMask);
+            }
+            if (pc.corrosion>0.0) {
+                float fine = noiseAt(uv * 4.0);
+                float acidMask, acidRim;
+                corrosionMasks(uv, n, fine, acidMask, acidRim);
+                vec3 charTint = vec3(0.09, 0.10, 0.07);
+                vec3 burnRimTint = vec3(0.36, 0.58, 0.11);
+                tint = mix(tint, charTint, acidMask);
+                tint = mix(tint, burnRimTint, acidRim);
+                rough = clamp(mix(mix(rough, 0.92, acidMask), 0.18, acidRim), 0.04, 1.0);
+            }
+        }
+        if (pc.wetness>0.0) {
+            tint*=wetnessTintFactor(pc.wetness);
+            rough=wetnessRoughness(rough,pc.wetness);
+        }
+        float alpha=(pc.family==5u || pc.family==6u) ? foliageCoverage(xy,pc.size) : 1.0;
+        pixels.data[dst]=packUnorm4x8(vec4(clamp(tint*(0.7+0.6*n),0.0,1.0),alpha));
+        pixels.data[pc.chainPixels+dst]=packUnorm4x8(vec4(normal*0.5+0.5,1));
+        pixels.data[2u*pc.chainPixels+dst]=packUnorm4x8(vec4(1.0,rough,0.0,0.0));
+        moments(dst,normal,roughnessMoment(rough));
+    } else {
+        uint oldSize=pc.size*2u;
+        vec4 albedo=vec4(0), normal=vec4(0), mrao=vec4(0); float roughMoment=0;
+        for (uint y=0;y<2u;y++) for(uint x=0;x<2u;x++) {
+            uint src=pc.previousOffset+(2u*xy.y+y)*oldSize+2u*xy.x+x;
+            albedo+=unpackUnorm4x8(pixels.data[src]);
+            normal.xyz+=vec3(uintBitsToFloat(pixels.data[3u*pc.chainPixels+src]),
+                uintBitsToFloat(pixels.data[4u*pc.chainPixels+src]),uintBitsToFloat(pixels.data[5u*pc.chainPixels+src]));
+            vec4 m=unpackUnorm4x8(pixels.data[2u*pc.chainPixels+src]);
+            mrao+=m; roughMoment+=uintBitsToFloat(pixels.data[6u*pc.chainPixels+src]);
+        }
+        albedo*=0.25; normal*=0.25; mrao*=0.25; mrao.g=roughnessFromMoment(roughMoment*0.25);
+        if (pc.family==5u || pc.family==6u) albedo.a=foliageCoverage(xy,pc.size);
+        pixels.data[dst]=packUnorm4x8(albedo);
+        pixels.data[pc.chainPixels+dst]=packUnorm4x8(vec4(normal.xyz*.5+.5,1.0));
+        pixels.data[2u*pc.chainPixels+dst]=packUnorm4x8(mrao);
+        moments(dst,normal.xyz,roughMoment*.25);
+    }
+}

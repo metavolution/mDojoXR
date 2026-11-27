@@ -1,0 +1,22 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0) uniform sampler2DMS rasterDepth;
+layout(set = 0, binding = 1, rg32f) uniform writeonly image2D opaqueDepthInterval;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(opaqueDepthInterval)))) return;
+    float lo = 1.0;
+    float hi = 0.0;
+    for (int sampleIndex = 0; sampleIndex < 4; ++sampleIndex) {
+        float depth = texelFetch(rasterDepth, pixel, sampleIndex).r;
+        if (isnan(depth) || isinf(depth) || depth < 0.0 || depth > 1.0) {
+            imageStore(opaqueDepthInterval, pixel, vec4(1.0, 1.0, 0.0, 0.0));
+            return;
+        }
+        lo = min(lo, depth);
+        hi = max(hi, depth);
+    }
+    imageStore(opaqueDepthInterval, pixel, vec4(lo, hi, 0.0, 0.0));
+}

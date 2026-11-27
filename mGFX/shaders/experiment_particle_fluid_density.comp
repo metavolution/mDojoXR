@@ -1,0 +1,84 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+// Renderer-local spatial particle moments. Each accepted particle contributes
+// only to grid nodes within its compact physical support; scientific state is
+// the immutable ParticlePopulation and is never modified by this pass.
+#include "lib/particle_fluid_field.glsl"
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer RoomBundle {
+    vec4 bundleVec4[];
+};
+layout(std430, set = 0, binding = 1) buffer MomentGrid {
+    ivec4 momentFixed[]; // mass, weighted node-relative xyz / support
+};
+
+layout(push_constant) uniform PushConstants {
+    uint particleCount;
+    uint sourceVec4Offset;
+    uint gridAxis;
+    uint fixedScale;
+    float boundsMinX;
+    float boundsMinY;
+    float boundsMinZ;
+    float supportRadius;
+    float boundsSizeX;
+    float boundsSizeY;
+    float boundsSizeZ;
+    float padding0;
+} pc;
+
+uint grid_index(uvec3 p) {
+    return p.x + pc.gridAxis * (p.y + pc.gridAxis * p.z);
+}
+
+// Explicit ties-away-from-zero rounding makes signed quantization portable.
+int signed_round(float x) {
+    return int(sign(x) * floor(abs(x) + 0.5));
+}
+
+void main() {
+    const uint particleIndex = gl_GlobalInvocationID.x;
+    if (particleIndex >= pc.particleCount || pc.gridAxis < 2u || pc.fixedScale == 0u ||
+        !(pc.supportRadius > 0.0) || isnan(pc.supportRadius) || isinf(pc.supportRadius)) return;
+    const vec4 particle = bundleVec4[pc.sourceVec4Offset + particleIndex];
+    const vec3 position = particle.xyz;
+    const vec3 boundsMin = vec3(pc.boundsMinX, pc.boundsMinY, pc.boundsMinZ);
+    const vec3 boundsSize = vec3(pc.boundsSizeX, pc.boundsSizeY, pc.boundsSizeZ);
+    if (particle.w != 1.0 || any(isnan(position)) || any(isinf(position)) || any(isnan(boundsMin)) ||
+        any(isinf(boundsMin)) || any(isnan(boundsSize)) || any(isinf(boundsSize)) ||
+        any(lessThanEqual(boundsSize, vec3(0.0)))) return;
+
+    const float maxAxis = float(pc.gridAxis - 1u);
+    const vec3 cellSize = boundsSize / maxAxis;
+    if (any(lessThanEqual(cellSize, vec3(0.0)))) return;
+    // Bound each axis separately in floating point before conversion. Infinite
+    // intermediate bounds from a distant finite particle safely clamp or fail
+    // the no-overlap check instead of overflowing an integer stencil radius.
+    const vec3 lower = ((position - vec3(pc.supportRadius)) - boundsMin) / cellSize;
+    const vec3 upper = ((position + vec3(pc.supportRadius)) - boundsMin) / cellSize;
+    if (any(greaterThan(lower, vec3(maxAxis))) || any(lessThan(upper, vec3(0.0)))) return;
+    const ivec3 lo = ivec3(ceil(clamp(lower, vec3(0.0), vec3(maxAxis))));
+    const ivec3 hi = ivec3(floor(clamp(upper, vec3(0.0), vec3(maxAxis))));
+
+    for (int z = lo.z; z <= hi.z; ++z)
+        for (int y = lo.y; y <= hi.y; ++y)
+            for (int x = lo.x; x <= hi.x; ++x) {
+                const vec3 node = boundsMin + vec3(x, y, z) * cellSize;
+                const vec3 normalizedOffset = (position - node) / pc.supportRadius;
+                const float distance2 = normalizedOffset.x * normalizedOffset.x
+                    + normalizedOffset.y * normalizedOffset.y + normalizedOffset.z * normalizedOffset.z;
+                if (distance2 >= 1.0) continue;
+                const float q = max(1.0 - distance2, 0.0);
+                const int mass = int(floor(q * q * q * float(pc.fixedScale) + 0.5));
+                if (mass <= 0) continue;
+                const vec3 scaled = (float(mass) * normalizedOffset) * kParticleMomentScale;
+                const ivec3 moments = ivec3(signed_round(scaled.x), signed_round(scaled.y), signed_round(scaled.z));
+                const uint index = grid_index(uvec3(x, y, z));
+                atomicAdd(momentFixed[index].x, mass);
+                atomicAdd(momentFixed[index].y, moments.x);
+                atomicAdd(momentFixed[index].z, moments.y);
+                atomicAdd(momentFixed[index].w, moments.z);
+            }
+}

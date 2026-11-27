@@ -1,0 +1,92 @@
+#version 460
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 1, std430) buffer HistogramBlock {
+    uint bins[256];
+};
+
+layout(set = 0, binding = 2, std430) buffer ExposureBlock {
+    float currentExposure;
+};
+
+layout(push_constant) uniform Push {
+    float minLogLum;
+    float inverseLogLumRange;
+    float timeDelta;
+    float adaptationSpeed;
+    float darkeningSpeed;
+    float minimumGain;
+    float maximumGain;
+    float targetLuminance;
+} pc;
+
+// Keep the histogram's uint ABI, but widen its reduction range with floats.
+// Stereo/high-resolution counts can overflow uint when multiplied by a bin
+// index or summed across bins; the weighted mean only needs approximate values.
+shared float sharedWeightedBins[256];
+shared float sharedCounts[256];
+
+void main() {
+    uint localIndex = gl_LocalInvocationIndex;
+    uint count = bins[localIndex];
+    
+    // Clear the bin for the next frame
+    bins[localIndex] = 0;
+
+    sharedCounts[localIndex] = float(count);
+    // Convert before multiplying: casting an already wrapped uint is too late.
+    sharedWeightedBins[localIndex] = float(count) * float(localIndex);
+    
+    barrier();
+
+    // Parallel reduction
+    for (uint cutoff = 128; cutoff > 0; cutoff /= 2) {
+        if (localIndex < cutoff) {
+            sharedCounts[localIndex] += sharedCounts[localIndex + cutoff];
+            sharedWeightedBins[localIndex] += sharedWeightedBins[localIndex + cutoff];
+        }
+        barrier();
+    }
+    
+    if (localIndex == 0) {
+        // A geometry-empty/startup HDR frame can legitimately produce no
+        // histogram samples: the analytical sky is composited later by the
+        // post pass and the histogram shader intentionally ignores black.
+        // Treating that empty histogram as bin zero maps it to minLogLum and
+        // drives exposure toward ~184x, washing every demo to white. Preserve
+        // the previous exposure instead; initialize an unwritten buffer to a
+        // neutral 1x exposure.
+        if (sharedCounts[0] == 0.0) {
+            if (!(currentExposure > 0.0) || isnan(currentExposure) || isinf(currentExposure)) {
+                currentExposure = 1.0;
+            }
+            return;
+        }
+
+        // Rounding must not move the mean outside the authored histogram range.
+        float avgBin = clamp(sharedWeightedBins[0] / sharedCounts[0], 0.0, 255.0);
+        
+        float weightedLogLum = (avgBin / 255.0) / pc.inverseLogLumRange + pc.minLogLum;
+        float avgLum = exp2(weightedLogLum);
+        
+        // Key value (middle gray)
+        float keyValue = pc.targetLuminance;
+        float targetExposure = clamp(keyValue / max(avgLum, 0.0001), pc.minimumGain, pc.maximumGain);
+        
+        // Temporal adaptation
+        float exposure = currentExposure;
+        if (!(exposure > 0.0) || isnan(exposure) || isinf(exposure)) {
+            exposure = targetExposure;
+        } else {
+            // Direction describes exposure gain, not scene luminance.
+            float speed = targetExposure > exposure ? pc.adaptationSpeed : pc.darkeningSpeed;
+            // Zero freezes even a valid retained value outside the usual
+            // adapted range; cold recovery above remains unchanged.
+            if (speed == 0.0) return;
+            float alpha = clamp(1.0 - exp(-max(pc.timeDelta, 0.0) * speed), 0.0, 1.0);
+            exposure = exposure + (targetExposure - exposure) * alpha;
+        }
+        
+        currentExposure = clamp(exposure, pc.minimumGain, pc.maximumGain);
+    }
+}

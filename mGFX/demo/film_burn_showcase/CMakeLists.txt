@@ -1,0 +1,2 @@
+add_executable(mgfx_demo_film_burn_showcase main.cpp)
+target_link_libraries(mgfx_demo_film_burn_showcase PRIVATE mgfx_scene mgfx_vk)

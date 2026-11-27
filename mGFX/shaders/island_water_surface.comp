@@ -1,0 +1,242 @@
+#version 460
+layout(local_size_x=8, local_size_y=8) in;
+layout(std430,set=0,binding=0) readonly buffer Field { uint field[]; };
+layout(std430,set=0,binding=1) readonly buffer Aux { uint aux[]; };
+layout(std430,set=0,binding=2) writeonly buffer Vertices { uint words[]; };
+layout(std430,set=0,binding=3) writeonly buffer Indices { uint indices[]; };
+layout(std430,set=0,binding=4) readonly buffer ExtraMask { uint extraMask[]; };
+layout(std430,set=0,binding=5) readonly buffer Seam { vec4 seam[]; };
+layout(std430,set=0,binding=6) writeonly buffer InspectionIndices { uint inspectionIndices[]; };
+layout(push_constant) uniform Push {
+    uint nx,nz,mode,spectrumAxis;
+    float originX,originZ,meanLevel,width;
+    float lengthM,rippleStrength,cascade0,cascade1;
+    float cascade2,waveHeight,windSpeed,timeSeconds;
+    uint cellCentered,maskWordOffset,oceanFade,sourceWordOffset;
+    uint auxWordOffset,extraWordOffset;
+    uint seamMode,seamX0,seamX1,seamZ0,seamZ1,seamSubdivisions,nativeFoam,foamDetailWordOffset;
+    float tideOffset;
+} pc;
+float finiteOrZero(float x) { return isnan(x) || isinf(x) ? 0.0 : x; }
+float f(uint i) { return finiteOrZero(uintBitsToFloat(field[pc.sourceWordOffset+i])); }
+float a(uint i) { return finiteOrZero(uintBitsToFloat(aux[pc.auxWordOffset+i])); }
+bool auxByte(uint i) { return ((aux[pc.auxWordOffset+i/4u] >> ((i%4u)*8u)) & 255u) != 0u; }
+vec4 weights(float t) { float s=1.0-t,t2=t*t,t3=t2*t; return vec4(s*s*s,3*t3-6*t2+4,-3*t3+3*t2+3*t+1,t3)/6.0; }
+float rippleAt(ivec2 q) { q=clamp(q,ivec2(0),ivec2(int(pc.nx)-1,int(pc.nz)-1)); return f((uint(q.y)*pc.nx+uint(q.x))*2u); }
+float sampleRipple(vec2 uv) {
+    vec2 p=clamp(uv,0.0,1.0)*vec2(pc.nx-1u,pc.nz-1u); ivec2 q=ivec2(floor(p)); vec2 t=fract(p);
+    vec4 wx=weights(t.x),wz=weights(t.y); float h=0;
+    for(int z=-1;z<=2;z++) for(int x=-1;x<=2;x++) h+=wx[x+1]*wz[z+1]*rippleAt(q+ivec2(x,z));
+    return h;
+}
+float spectralAt(uint plane,ivec2 q) {
+    int n=int(pc.spectrumAxis); q=(q% n+ivec2(n))%n;
+    return a(plane*pc.spectrumAxis*pc.spectrumAxis+uint(q.y)*pc.spectrumAxis+uint(q.x));
+}
+float sampleSpectrum(uint plane,vec2 localXZ,float extent) {
+    vec2 p=fract(localXZ/extent+0.5)*float(pc.spectrumAxis); ivec2 q=ivec2(floor(p)); vec2 t=fract(p);
+    vec4 wx=weights(t.x),wz=weights(t.y); float h=0;
+    for(int z=-1;z<=2;z++) for(int x=-1;x<=2;x++) h+=wx[x+1]*wz[z+1]*spectralAt(plane,q+ivec2(x,z));
+    return h;
+}
+float galleryHeight(vec2 xz) {
+    if(pc.mode==5u) { vec2 world=xz+vec2(pc.originX,pc.originZ); return sampleSpectrum(0u,world,pc.cascade0)+0.72*sampleSpectrum(1u,world,pc.cascade1)+0.48*sampleSpectrum(2u,world,pc.cascade2)+pc.rippleStrength*sampleRipple(fract(world*0.045+0.5)); }
+    float h=sampleRipple(xz/vec2(pc.width,pc.lengthM)+0.5)*1.8;
+    const float wl[4]=float[4](2.9,1.6,0.85,0.42), amp[4]=float[4](1.0,0.69,0.44,0.25);
+    const vec2 dir[4]=vec2[4](vec2(0.92,0.39),vec2(-0.31,0.95),vec2(0.62,-0.78),vec2(-0.87,-0.49));
+    for(int i=0;i<4;i++) { float k=6.28318530718/wl[i]; float omega=sqrt(9.81*k)*(0.55+pc.windSpeed*0.16); h+=pc.waveHeight*amp[i]*sin(dot(dir[i],xz)*k+pc.timeSeconds*omega); }
+    return h;
+}
+bool nativeWet(uint i);
+float nativeSurface(uint i) {
+    return pc.mode==9u ? a(i)+f(i*4u) : pc.meanLevel+f(i*4u+1u);
+}
+// Obstacle columns are renderer-only observations. Reconstruct solely from
+// cardinal wet neighbors, inside the visible solid interval and above the
+// original bed. No numerical depth or solver mask is modified.
+bool obstacleHeight(uint i,out float y) {
+    if((pc.mode!=0u && pc.mode!=9u) || pc.maskWordOffset==0xffffffffu || nativeWet(i)) return false;
+    uint o=pc.extraWordOffset+i*4u;
+    float lo=uintBitsToFloat(extraMask[o]), hi=uintBitsToFloat(extraMask[o+1u]);
+    float ground=uintBitsToFloat(extraMask[o+2u]), valid=uintBitsToFloat(extraMask[o+3u]);
+    if(valid<0.5 || isnan(lo) || isnan(hi) || isnan(ground) || isinf(lo) || isinf(hi) || isinf(ground)) return false;
+    uint x=i%pc.nx,z=i/pc.nx, n=0u; float sum=0.0;
+    if(x>0u && nativeWet(i-1u)) {sum+=nativeSurface(i-1u); ++n;}
+    if(x+1u<pc.nx && nativeWet(i+1u)) {sum+=nativeSurface(i+1u); ++n;}
+    if(z>0u && nativeWet(i-pc.nx)) {sum+=nativeSurface(i-pc.nx); ++n;}
+    if(z+1u<pc.nz && nativeWet(i+pc.nx)) {sum+=nativeSurface(i+pc.nx); ++n;}
+    if(n==0u) return false;
+    y=sum/float(n);
+    return y>lo+0.005 && y<hi-0.005 && y>ground+0.005;
+}
+// Profiles are the same coarse edge samples for both meshes. Fine coast
+// vertices interpolate them, so both sides meet even between ocean vertices.
+vec4 seamSample(uint offset, float t, uint count, uint channel) {
+    t=clamp(t,0.0,float(count-1u)); uint i=uint(floor(t)), j=min(i+1u,count-1u);
+    return mix(seam[2u*(offset+i)+channel],seam[2u*(offset+j)+channel],fract(t));
+}
+bool seamValue(uint x,uint z,out vec4 value,out float foam,out vec2 worldXZ,out bool edgeWet,out float blend) {
+    blend=0.0;
+    if(pc.seamMode==0u) return false;
+    uint zn=pc.seamZ1-pc.seamZ0+1u, xn=pc.seamX1-pc.seamX0+1u;
+    uint offset, count; float t;
+    if(pc.seamMode==1u) {
+        if(z>=pc.seamZ0 && z<=pc.seamZ1 && (x==pc.seamX0 || x==pc.seamX1)) {
+            offset=x==pc.seamX0 ? 0u : zn; t=float(z-pc.seamZ0); count=zn;
+        } else if(x>=pc.seamX0 && x<=pc.seamX1 && (z==pc.seamZ0 || z==pc.seamZ1)) {
+            offset=2u*zn+(z==pc.seamZ0 ? 0u : xn); t=float(x-pc.seamX0); count=xn;
+        }
+        else return false;
+        value=seamSample(offset,t,count,0u); vec4 attrs=seamSample(offset,t,count,1u);
+        foam=attrs.x; worldXZ=attrs.zw;
+        edgeWet=seam[2u*(offset+uint(t))+1u].y>=0.5;
+        blend=1.0; return true;
+    }
+    uint west=x, east=pc.nx-1u-x, south=z, north=pc.nz-1u-z;
+    uint d=min(min(west,east),min(south,north));
+    if(d>=pc.seamSubdivisions) return false;
+    float sub=float(pc.seamSubdivisions);
+    if(d==west) { offset=0u; t=float(z)/sub; count=zn; }
+    else if(d==east) { offset=zn; t=float(z)/sub; count=zn; }
+    else if(d==south) { offset=2u*zn; t=float(x)/sub; count=xn; }
+    else { offset=2u*zn+xn; t=float(x)/sub; count=xn; }
+    value=seamSample(offset,t,count,0u); vec4 attrs=seamSample(offset,t,count,1u);
+    foam=attrs.x; worldXZ=attrs.zw;
+    uint low=uint(floor(t)),high=uint(ceil(t));
+    // A fine segment is owned only when both ends of its containing coarse
+    // ocean segment are wet. At exact coarse vertices, use that vertex alone.
+    edgeWet=seam[2u*(offset+low)+1u].y>=0.5 && seam[2u*(offset+high)+1u].y>=0.5;
+    blend=1.0-smoothstep(0.0,sub,float(d)); return true;
+}
+// Both geometry and geometric normals approach the flat, mean-level horizon.
+// This is a presentation derivative and does not change the offshore field.
+float oceanEdgeFade(uint x,uint z) {
+    if(pc.oceanFade==0u) return 1.0;
+    vec2 edge=abs(vec2(x,z)/vec2(pc.nx-1u,pc.nz-1u)*2.0-1.0);
+    return 1.0-smoothstep(0.8,1.0,max(edge.x,edge.y));
+}
+vec3 position(uint i) {
+    uint x=i%pc.nx,z=i/pc.nx;
+    vec2 uv=pc.cellCentered!=0u ? (vec2(x,z)+0.5)/vec2(pc.nx,pc.nz) : vec2(x,z)/vec2(pc.nx-1u,pc.nz-1u);
+    vec2 base=(uv-0.5)*vec2(pc.width,pc.lengthM),local=base;
+    float y=pc.meanLevel+pc.tideOffset;
+    if(pc.mode==0u) { local=vec2(f(i*4u),f(i*4u+2u)); y+=f(i*4u+1u); }
+    else if(pc.mode==1u) { local+=vec2(f(i*4u),f(i*4u+2u)); y+=f(i*4u+1u); }
+    else if(pc.mode==2u) y+=f(i);
+    else if(pc.mode==3u) y+=-0.38+a(i)+f(i*4u);
+    else if(pc.mode==9u) y=a(i)+f(i*4u); // explicit world-Y bed + depth
+    else if(pc.mode==4u) y+=clamp((f(i*4u)-1.0)*4.0,-0.06,0.06);
+    else y+=galleryHeight(local);
+    float obstacleY;
+    if(obstacleHeight(i,obstacleY)) y=obstacleY;
+    if(pc.oceanFade!=0u) {
+        float fade=oceanEdgeFade(x,z);
+        local=mix(base,local,fade); y=mix(pc.meanLevel+pc.tideOffset,y,fade);
+    }
+    if(pc.seamMode==1u) {
+        vec2 q=vec2(x,z), lo=vec2(pc.seamX0,pc.seamZ0), hi=vec2(pc.seamX1,pc.seamZ1);
+        float distanceToRect=length(max(max(lo-q,q-hi),vec2(0.0)));
+        local=mix(base,local,smoothstep(0.0,2.0,distanceToRect));
+    }
+    vec4 edge; vec2 edgeXZ; bool edgeWet; float foam,blend;
+    vec2 worldXZ=local+vec2(pc.originX,pc.originZ);
+    if(seamValue(x,z,edge,foam,edgeXZ,edgeWet,blend)) {
+        y=mix(y,pc.meanLevel+edge.x,blend);
+        // Snap only the interface itself. Moving interior rows toward the edge
+        // would compress the fine mesh rather than fix a rounding seam.
+        if(blend==1.0) worldXZ=edgeXZ;
+    }
+    return vec3(worldXZ.x,y,worldXZ.y);
+}
+bool nativeWet(uint i) {
+    if(pc.mode==0u) return auxByte(i);
+    if(pc.mode==2u || pc.mode==4u) return !auxByte(i);
+    if(pc.mode==3u || pc.mode==9u) return f(i*4u)>0.00001;
+    if((pc.mode==1u || pc.mode==5u || pc.mode==6u) && pc.maskWordOffset!=0xffffffffu)
+        return ((extraMask[pc.extraWordOffset+i/4u]>>((i%4u)*8u))&255u)!=0u;
+    if(pc.mode==6u) { vec2 uv=vec2(i%pc.nx,i/pc.nx)/vec2(pc.nx-1u,pc.nz-1u)*2.0-1.0; return dot(uv,uv)<=1.0; }
+    return true;
+}
+bool wet(uint i) {
+    vec4 edge; vec2 edgeXZ; float foam,blend; bool edgeWet;
+    if(seamValue(i%pc.nx,i/pc.nx,edge,foam,edgeXZ,edgeWet,blend) && blend==1.0) return edgeWet;
+    float obstacleY;
+    return nativeWet(i) || obstacleHeight(i,obstacleY);
+}
+void vertex(uint index,vec3 p,vec3 n,vec2 uv,uint id,float foam,float edgeBlend) {
+    uint o=index*12u; for(uint k=0;k<12u;k++) words[o+k]=0u;
+    words[o]=floatBitsToUint(p.x); words[o+1]=floatBitsToUint(p.y); words[o+2]=floatBitsToUint(p.z);
+    words[o+3]=floatBitsToUint(n.x); words[o+4]=floatBitsToUint(n.y); words[o+5]=floatBitsToUint(n.z);
+    vec3 color=vec3(1.0);
+    if(pc.seamMode!=0u) color=mix(vec3(0.82,0.9,0.94),vec3(1.0),clamp(foam,0.0,1.0));
+    else if(pc.nativeFoam!=0u) color=mix(vec3(1.0),vec3(1.25),clamp(foam,0.0,1.0));
+    if(pc.mode==4u) { float v=clamp(f(id*4u+3u)*90.0,-1.0,1.0); color=mix(vec3(0.3,0.55,0.9),vec3(1.0,0.45,0.2),v*0.5+0.5); }
+    // Obstacle interval accompanies the compact vertex solely so interpolation
+    // can validate a reconstructed endpoint without touching solver state.
+    bool hasColumn=false;
+    if((pc.mode==0u || pc.mode==9u) && pc.maskWordOffset!=0xffffffffu) {
+        uint column=pc.extraWordOffset+id*4u;
+        float columnValid=uintBitsToFloat(extraMask[column+3u]);
+        bool invalidColumn=isnan(columnValid) || isinf(columnValid);
+        hasColumn=invalidColumn || columnValid>=0.5;
+        if(hasColumn) {
+            for(uint k=0u;k<3u;++k) words[o+6u+k]=extraMask[column+k];
+            if(invalidColumn) words[o+6u]=0x7fc00000u;
+        }
+    }
+    words[o+9]=floatBitsToUint(wet(id) ? 1.0 : 0.0);
+    words[o+10]=floatBitsToUint(clamp(foam,0.0,1.0));
+    uint packed=packUnorm4x8(vec4(clamp(color/1.25,0.0,1.0),0.0));
+    bool hasFlow=pc.foamDetailWordOffset!=0xffffffffu && nativeWet(id) &&
+        !(pc.seamMode==2u && edgeBlend>=1.0);
+    if(hasFlow) {
+        uint base=pc.foamDetailWordOffset+id*4u;
+        vec4 c=vec4(finiteOrZero(uintBitsToFloat(field[base])),finiteOrZero(uintBitsToFloat(field[base+1u])),
+                    finiteOrZero(uintBitsToFloat(field[base+2u])),finiteOrZero(uintBitsToFloat(field[base+3u])));
+        if(dot(c.xy,c.xy)>1e-6 && dot(c.zw,c.zw)>1e-6) {
+            const float invTau=0.15915494309189535;
+            vec2 phase=fract(vec2(atan(c.y,c.x),atan(c.w,c.z))*invTau+1.0);
+            uvec2 q=uvec2(round(phase*4095.0));
+            packed=(q.x&4095u)|((q.y&4095u)<<12u)|0x04000000u;
+        }
+    }
+    words[o+11]=packed | (nativeWet(id) ? 0x01000000u : 0u) | (hasColumn ? 0x02000000u : 0u);
+}
+void main() {
+    uvec2 c=gl_GlobalInvocationID.xy; if(c.x>=pc.nx || c.y>=pc.nz) return;
+    uint id=c.y*pc.nx+c.x;
+    uint left=c.y*pc.nx+(c.x>0u ? c.x-1u : c.x);
+    uint right=c.y*pc.nx+min(c.x+1u,pc.nx-1u);
+    uint above=(c.y>0u ? c.y-1u : c.y)*pc.nx+c.x;
+    uint below=min(c.y+1u,pc.nz-1u)*pc.nx+c.x;
+    vec3 p=position(id);
+    // Dry bed/obstacle tops do not supply a surface tangent.
+    vec3 dx=(wet(right) ? position(right) : p)-(wet(left) ? position(left) : p);
+    vec3 dz=(wet(below) ? position(below) : p)-(wet(above) ? position(above) : p);
+    vec3 n=cross(dz,dx); n=dot(n,n)>1e-12 ? normalize(n):vec3(0,1,0);
+    vec4 edge; vec2 edgeXZ; bool edgeWet; float edgeFoam,edgeBlend=0.0;
+    float foam=pc.nativeFoam!=0u ? clamp(f(id*4u+3u),0.0,1.0) : 0.0;
+    if(seamValue(c.x,c.y,edge,edgeFoam,edgeXZ,edgeWet,edgeBlend)) {
+        vec3 en=edge.yzw; if(dot(en,en)>1e-12) n=normalize(mix(n,normalize(en),edgeBlend));
+        foam=mix(foam,edgeFoam,edgeBlend);
+    }
+    if(pc.oceanFade!=0u) {
+        vec3 fadedNormal=mix(vec3(0,1,0),n,oceanEdgeFade(c.x,c.y));
+        n=dot(fadedNormal,fadedNormal)>1e-12 ? normalize(fadedNormal) : vec3(0,1,0);
+    }
+    if(pc.nativeFoam!=0u && !nativeWet(id)) foam=0.0;
+    vertex(id,p,n,p.xz*.02,id,foam,edgeBlend);
+    if(c.x+1>=pc.nx || c.y+1>=pc.nz) return;
+    uint a0=c.y*pc.nx+c.x,b=a0+1,d=a0+pc.nx+1,e=a0+pc.nx;
+    // Production outward-CCW winding, shared by display and ownership indices.
+    uint ids[6]=uint[6](a0,e,b,b,e,d); uint dst=(c.y*(pc.nx-1u)+c.x)*6u;
+    for(uint tri=0;tri<2;tri++) {
+        uint j=tri*3u; bool triangleWet=wet(ids[j]) && wet(ids[j+1]) && wet(ids[j+2]);
+        bool owned=!(pc.seamMode==1u && c.x>=pc.seamX0 && c.x<pc.seamX1 && c.y>=pc.seamZ0 && c.y<pc.seamZ1);
+        triangleWet=triangleWet && owned;
+        for(uint v=0;v<3u;v++) {
+            indices[dst+j+v]=triangleWet ? ids[j+v] : ids[j];
+            inspectionIndices[dst+j+v]=owned ? ids[j+v] : ids[j];
+        }
+    }
+}

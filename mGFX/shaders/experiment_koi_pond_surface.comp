@@ -1,0 +1,163 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer RoomBundle {
+    uint sourceWords[];
+};
+layout(std430, set = 0, binding = 1) writeonly buffer VertexOutput {
+    uint vertexWords[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint surfaceAxis;
+    uint rippleAxis;
+    uint rippleWordOffset;
+    uint padding0;
+
+    float pondHalfWidth;
+    float pondHalfHeight;
+    float waveHeight;
+    float windSpeed;
+
+    float timeSeconds;
+    float normalStepX;
+    float normalStepZ;
+    float colorExposure;
+} pc;
+
+float ripple_at(int x, int y) {
+    const int n = int(pc.rippleAxis);
+    x = clamp(x, 0, n - 1);
+    y = clamp(y, 0, n - 1);
+    const uint cell = uint(y) * pc.rippleAxis + uint(x);
+    return uintBitsToFloat(sourceWords[pc.rippleWordOffset + cell * 2u]);
+}
+
+vec4 cubic_bspline_weights(float t) {
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    const float omt = 1.0 - t;
+    return vec4(
+        (omt * omt * omt) / 6.0,
+        (3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+        (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+        t3 / 6.0);
+}
+
+float sample_ripple(vec2 worldXZ) {
+    const vec2 uv = clamp(vec2(
+        worldXZ.x / (2.0 * pc.pondHalfWidth) + 0.5,
+        worldXZ.y / (2.0 * pc.pondHalfHeight) + 0.5), 0.0, 1.0);
+    const vec2 texel = uv * float(pc.rippleAxis - 1u);
+    const ivec2 base = ivec2(floor(texel));
+    const vec2 f = fract(texel);
+    const vec4 wx = cubic_bspline_weights(f.x);
+    const vec4 wy = cubic_bspline_weights(f.y);
+    float sum = 0.0;
+    for (int j = -1; j <= 2; ++j) {
+        float row = 0.0;
+        for (int i = -1; i <= 2; ++i) {
+            row += wx[i + 1] * ripple_at(base.x + i, base.y + j);
+        }
+        sum += wy[j + 1] * row;
+    }
+    return sum;
+}
+
+float surface_height(vec2 worldXZ) {
+    const float wavelengths[4] = float[4](2.9, 1.6, 0.85, 0.42);
+    const float amplitudes[4] = float[4](1.00, 0.69, 0.44, 0.25);
+    const vec2 directions[4] = vec2[4](
+        vec2(0.92, 0.39), vec2(-0.31, 0.95),
+        vec2(0.62, -0.78), vec2(-0.87, -0.49));
+
+    float wave = sample_ripple(worldXZ) * 1.8;
+    for (int i = 0; i < 4; ++i) {
+        const float k = 6.28318530718 / wavelengths[i];
+        const float omega = sqrt(9.81 * k) * (0.55 + pc.windSpeed * 0.16);
+        const float phase = dot(directions[i], worldXZ) * k + pc.timeSeconds * omega;
+        wave += pc.waveHeight * amplitudes[i] * sin(phase);
+    }
+    return wave;
+}
+
+// Mirrors epi_sculpt::koiPondBasinHeight in ExperimentGpuDerivationExecutor.h
+float koi_basin_height(vec2 normXZ) {
+    const float r2 = min(dot(normXZ, normXZ), 1.25);
+    const float bowl = -0.36 + 0.315 * clamp(r2, 0.0, 1.0);
+    const float pebbles = 0.012 * sin(normXZ.x * 18.0 + cos(normXZ.y * 15.0))
+                        * cos(normXZ.y * 19.0 - sin(normXZ.x * 14.0));
+    return bowl + pebbles;
+}
+
+void store_float(uint base, uint word, float value) {
+    vertexWords[base + word] = floatBitsToUint(value);
+}
+void store_vec3(uint base, uint word, vec3 value) {
+    store_float(base, word + 0u, value.x);
+    store_float(base, word + 1u, value.y);
+    store_float(base, word + 2u, value.z);
+}
+void store_vec4(uint base, uint word, vec4 value) {
+    store_float(base, word + 0u, value.x);
+    store_float(base, word + 1u, value.y);
+    store_float(base, word + 2u, value.z);
+    store_float(base, word + 3u, value.w);
+}
+
+void main() {
+    const uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= pc.surfaceAxis || id.y >= pc.surfaceAxis) return;
+
+    const float denom = float(max(pc.surfaceAxis - 1u, 1u));
+    const vec2 uv = vec2(id) / denom;
+    const vec2 normXZ = uv * 2.0 - 1.0;
+    const vec2 worldXZ = vec2(
+        mix(-pc.pondHalfWidth, pc.pondHalfWidth, uv.x),
+        mix(-pc.pondHalfHeight, pc.pondHalfHeight, uv.y));
+    const float h = surface_height(worldXZ);
+    const float hpx = surface_height(worldXZ + vec2(pc.normalStepX, 0.0));
+    const float hmx = surface_height(worldXZ - vec2(pc.normalStepX, 0.0));
+    const float hpz = surface_height(worldXZ + vec2(0.0, pc.normalStepZ));
+    const float hmz = surface_height(worldXZ - vec2(0.0, pc.normalStepZ));
+    const float hx = (hpx - hmx) / max(2.0 * pc.normalStepX, 0.0001);
+    const float hz = (hpz - hmz) / max(2.0 * pc.normalStepZ, 0.0001);
+    const float laplacian = (hpx - 2.0 * h + hmx) / max(pc.normalStepX * pc.normalStepX, 1e-5)
+                          + (hpz - 2.0 * h + hmz) / max(pc.normalStepZ * pc.normalStepZ, 1e-5);
+
+    const float basinY = koi_basin_height(normXZ);
+    const float waterDepth = max(h - basinY, 0.015);
+    const float lensConv = clamp(-laplacian * waterDepth * 0.18, -0.55, 0.78);
+    const float causticFocus = clamp((1.0 / max(1.0 - lensConv, 0.25) - 1.0) * exp(-1.8 * waterDepth), 0.0, 1.2);
+    const float rimProx = clamp(1.0 - waterDepth / 0.12, 0.0, 1.0);
+    const float rimSmooth = rimProx * rimProx * (3.0 - 2.0 * rimProx);
+    const float slope2 = hx * hx + hz * hz;
+    const float rimFoam = clamp(rimSmooth * (0.42 + 1.8 * sqrt(slope2) + max(-laplacian * 0.01, 0.0)), 0.0, 1.0);
+
+    const vec3 normal = normalize(vec3(-hx, 1.0, -hz));
+    const vec3 tangent = normalize(vec3(1.0, hx, 0.0));
+    const float depthFactor = clamp((waterDepth - 0.04) / 0.34, 0.0, 1.0);
+    const float crest = clamp(0.5 + h * pc.colorExposure, 0.0, 1.0);
+    const float rippleGlint = smoothstep(0.05, 0.85, max(-laplacian * 0.015, 0.0) + slope2 * 2.2);
+    vec3 color = mix(vec3(0.065, 0.33, 0.33), vec3(0.018, 0.12, 0.14), depthFactor);
+    color = mix(color, vec3(0.23, 0.46, 0.42), crest * 0.25);
+    color += vec3(0.22, 0.48, 0.44) * (causticFocus * 0.28);
+    color = mix(color, vec3(0.68, 0.86, 0.84), rippleGlint * 0.32);
+    color = mix(color, vec3(0.90, 0.96, 0.95), rimFoam * 0.65);
+    const float transmittanceAlpha = clamp(1.0 - rimFoam * 0.72, 0.22, 1.0);
+
+    const uint vertexIndex = id.y * pc.surfaceAxis + id.x;
+    const uint base = vertexIndex * 24u;
+    store_vec3(base, 0u, vec3(worldXZ.x, h, worldXZ.y));
+    store_vec3(base, 3u, normal);
+    store_float(base, 6u, uv.x);
+    store_float(base, 7u, uv.y);
+    store_vec4(base, 8u, vec4(color, transmittanceAlpha));
+    store_vec4(base, 12u, vec4(tangent, 1.0));
+    vertexWords[base + 16u] = 0u;
+    vertexWords[base + 17u] = 0u;
+    vertexWords[base + 18u] = 0u;
+    vertexWords[base + 19u] = 0u;
+    store_vec4(base, 20u, vec4(0.0));
+}

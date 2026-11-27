@@ -1,0 +1,4 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define ISLAND_PARTICLE_TERRAIN_CLIP 1
+#include "lib/particle_fluid_surface_extract.glsl"

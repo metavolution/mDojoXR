@@ -1,0 +1,147 @@
+{
+  "schema": "mdojoxr.independent-room-copy.v1",
+  "id": "rooml0202",
+  "original_id": "room03s2",
+  "origin_manifest": "ORIGIN.json",
+  "files": [
+    {
+      "path": "src/app/AppOptions.cpp",
+      "origin": "src/app/AppOptions.cpp",
+      "sha256_at_copy": "6d09c1820efe33fbedf75f80567881060f15d9eb3af6adaa37e5e7cebf46dc81",
+      "bytes": 37922,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0102/src/app/AppOptions.cpp"
+    },
+    {
+      "path": "src/app/AssetPreflightCommand.cpp",
+      "origin": "src/app/AssetPreflightCommand.cpp",
+      "sha256_at_copy": "911fe39c241a100c35aefa8fb51326b0e52e17e076fdef35746469b27779e674",
+      "bytes": 47321,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0102/src/app/AssetPreflightCommand.cpp"
+    },
+    {
+      "path": "src/app/PresentationCaptureStamp.h",
+      "origin": "src/app/PresentationCaptureStamp.h",
+      "origin_kind": "modified-copy"
+    },
+    {
+      "path": "src/app/QuestEyeResolutionPolicy.h",
+      "origin": "src/app/QuestEyeResolutionPolicy.h",
+      "sha256_at_copy": "ee91d6c8faaedd6fe4ef2ebcc59d854d535422825d8809a6d4884f92d32168d7",
+      "bytes": 3803,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0102/src/app/QuestEyeResolutionPolicy.h"
+    },
+    {
+      "path": "src/app/QuestRoomSelection.h",
+      "origin": "src/app/QuestRoomSelection.h",
+      "sha256_at_copy": "6ff833617463727b247995939bcd56e0c2a7ad192b9b6865d817b38d5730821e",
+      "bytes": 7087,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0102/src/app/QuestRoomSelection.h"
+    },
+    {
+      "path": "src/app/Room04x1Selection.h",
+      "origin": "src/app/Room04x1Selection.h",
+      "origin_kind": "modified-copy"
+    },
+    {
+      "path": "src/app/RoomL0202FactsJson.h",
+      "origin": "src/app/Room03s2FactsJson.h",
+      "sha256_at_copy": "61b7186f7bc8e29860422dae2a7c051d793d0ffe54f8b121adcc21a89c31b7f2",
+      "bytes": 3364,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0102/src/app/RoomL0102FactsJson.h"
+    },
+    {
+      "path": "src/app/RoomL0202Selection.h",
+      "origin": "src/app/Room03s2Selection.h",
+      "sha256_at_copy": "2e359ab822e2e15c0c590ced3ecc666b6684adba726503392a0e6fcf3ef1f4af",
+      "bytes": 1633,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0102/src/app/RoomL0102Selection.h"
+    },
+    {
+      "path": "src/app/SceneAssetSelection.h",
+      "origin": "src/app/SceneAssetSelection.h",
+      "sha256_at_copy": "8cacafb5a88a97230777c090ed08d142a57431752596a4be7af3edde0a395f15",
+      "bytes": 6582,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0102/src/app/SceneAssetSelection.h"
+    },
+    {
+      "path": "src/app/SceneWorkloadIdentityJson.h",
+      "origin": "src/app/SceneWorkloadIdentityJson.h",
+      "sha256_at_copy": "b307a7e9a90d8671aab1e73b8ddc23e8723980a7f534f30bcd040a70e91468f6",
+      "bytes": 17777,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0102/src/app/SceneWorkloadIdentityJson.h"
+    },
+    {
+      "path": "src/render/WorldRenderContract.h",
+      "origin": "src/render/WorldRenderContract.h",
+      "sha256_at_copy": "d94232eca44cc0c0392c29ee2e07b0ef228be17cf67aa1d4173928de07990900",
+      "bytes": 21097,
+      "role": "product-integration",
+      "source_copy": "roomsL01/rooml0102/src/render/WorldRenderContract.h"
+    },
+    {
+      "path": "src/render/procedural2A/RoomL0202Composition.cpp",
+      "origin": "src/render/procedural2A/Room03s2Composition.cpp",
+      "sha256_at_copy": "08e64b8e5415e6c8a6d2ef1b64049be5565536f1030ee8efb2ba5202ab4914ec",
+      "bytes": 7136,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0102/src/render/procedural2A/RoomL0102Composition.cpp"
+    },
+    {
+      "path": "src/render/procedural2A/RoomL0202Composition.h",
+      "origin": "src/render/procedural2A/Room03s2Composition.h",
+      "sha256_at_copy": "4c7a2ac29761242b96e43a85dadf651fad61b0a31a730b59fcd8d27ebcbe2c89",
+      "bytes": 959,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0102/src/render/procedural2A/RoomL0102Composition.h"
+    },
+    {
+      "path": "src/render/procedural2A/RoomL0202Facts.h",
+      "origin": "src/render/procedural2A/Room03s2Facts.h",
+      "sha256_at_copy": "822055ab9c7fae7afe37e6f6d5b36070445d9b3c44270cfd8921558bf1739be8",
+      "bytes": 2872,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0102/src/render/procedural2A/RoomL0102Facts.h"
+    },
+    {
+      "path": "src/render/procedural2A/RoomL0202Identity.h",
+      "origin": "src/render/procedural2A/Room03s2Identity.h",
+      "sha256_at_copy": "0c0b972cb958a7247854205dc4b5b4b55a3116932ff968bb8ecf7dfce48a0a36",
+      "bytes": 9546,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0102/src/render/procedural2A/RoomL0102Identity.h"
+    },
+    {
+      "path": "src/render/procedural2A/RoomL0202Presentation.cpp",
+      "origin": "src/render/procedural2A/Room03s2Presentation.cpp",
+      "sha256_at_copy": "ff21eb994b3fc013b31fb804fe27e98383a5009f406a29f79c8fe10ef52d0202",
+      "bytes": 3769,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0102/src/render/procedural2A/RoomL0102Presentation.cpp"
+    },
+    {
+      "path": "src/render/procedural2A/RoomL0202Presentation.h",
+      "origin": "src/render/procedural2A/Room03s2Presentation.h",
+      "sha256_at_copy": "3a8a9f4647a634c157991136d562ab66e080bcf970cc7fd270eddb8739f30812",
+      "bytes": 2348,
+      "role": "room-core",
+      "source_copy": "roomsL01/rooml0102/src/render/procedural2A/RoomL0102Presentation.h"
+    },
+    {
+      "path": "src/tracking/DesktopTrackingSource.h",
+      "origin": "src/tracking/DesktopTrackingSource.h",
+      "role": "product-integration",
+      "source_copy": "src/tracking/DesktopTrackingSource.h",
+      "sha256_at_copy": "35ad4e8fa435a3d4c0b2fca57b2ffd7d2ce7b57a45604e672b746d5a357af2b3"
+    }
+  ],
+  "parent_id": "rooml0102",
+  "promotion_manifest": "PROMOTION.json"
+}

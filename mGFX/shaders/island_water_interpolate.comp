@@ -1,0 +1,94 @@
+#version 460
+// Presentation-only interpolation of two already-derived water surfaces.
+// Both input vertices and wet indicators belong to accepted publications.
+layout(local_size_x=8, local_size_y=8) in;
+layout(std430,set=0,binding=0) readonly buffer Previous { uint oldWords[]; };
+layout(std430,set=0,binding=1) readonly buffer Current { uint newWords[]; };
+layout(std430,set=0,binding=2) writeonly buffer Vertices { uint result[]; };
+layout(std430,set=0,binding=3) writeonly buffer Indices { uint indices[]; };
+layout(push_constant) uniform Push {
+    uint nx,nz; float factor; uint seamMode;
+    uint seamX0,seamX1,seamZ0,seamZ1;
+} pc;
+float previous(uint i) { return uintBitsToFloat(oldWords[i]); }
+float current(uint i) { return uintBitsToFloat(newWords[i]); }
+// Coverage is presentation-only; a dry bed or rock top must never be mixed
+// into a visible free-surface height. The original producer wet bit is kept
+// in the high byte of word 11. For a reconstructed dry solid node, verify that its
+// endpoint still lies strictly inside the sampled rock and above original bed.
+bool endpointValid(uint id,bool old) {
+    uint o=id*12u;
+    float present=old ? previous(o+9u) : current(o+9u);
+    if (!(present>=0.5)) return false;
+    uint flags=(old ? oldWords[o+11u] : newWords[o+11u])>>24u;
+    if ((flags&1u)!=0u) return true;
+    if ((flags&2u)==0u) return true; // ordinary seam/mask coverage, no solid column
+    float lo=old ? previous(o+6u) : current(o+6u);
+    float hi=old ? previous(o+7u) : current(o+7u);
+    float ground=old ? previous(o+8u) : current(o+8u);
+    if (isnan(lo)||isnan(hi)||isnan(ground)||isinf(lo)||isinf(hi)||isinf(ground)) return false;
+    float y=old ? previous(o+1u) : current(o+1u);
+    return !(isnan(lo)||isnan(hi)||isnan(ground)||isnan(y)||isinf(lo)||isinf(hi)||isinf(ground)||isinf(y)) &&
+        y>lo+0.005 && y<hi-0.005 && y>ground+0.005;
+}
+float coverage(uint id) {
+    return mix(endpointValid(id,true) ? 1.0 : 0.0,endpointValid(id,false) ? 1.0 : 0.0,pc.factor);
+}
+uint mixFoamPhase(uint oldPacked,uint newPacked,float factor) {
+    const float tau=6.283185307179586;
+    const float invTau=0.15915494309189535;
+    uint result=0u;
+    for(uint axis=0u;axis<2u;++axis) {
+        uint shift=axis*12u;
+        float a=tau*float((oldPacked>>shift)&4095u)/4095.0;
+        float b=tau*float((newPacked>>shift)&4095u)/4095.0;
+        vec2 v=mix(vec2(cos(a),sin(a)),vec2(cos(b),sin(b)),factor);
+        if(dot(v,v)<1e-8) v=factor<0.5 ? vec2(cos(a),sin(a)) : vec2(cos(b),sin(b));
+        uint q=uint(round(fract(atan(v.y,v.x)*invTau+1.0)*4095.0));
+        result|=(q&4095u)<<shift;
+    }
+    return result;
+}
+void main() {
+    uvec2 c=gl_GlobalInvocationID.xy;
+    if(c.x>=pc.nx || c.y>=pc.nz) return;
+    uint id=c.y*pc.nx+c.x, o=id*12u;
+    bool oldValid=endpointValid(id,true), newValid=endpointValid(id,false);
+    // A lone valid endpoint is held while its coverage changes. Mixing it
+    // against a dry bed/obstacle top creates a floating triangular sheet.
+    float positionFactor=oldValid && !newValid ? 0.0 : !oldValid && newValid ? 1.0 : pc.factor;
+    for(uint k=0;k<6u;++k) result[o+k]=floatBitsToUint(mix(previous(o+k),current(o+k),positionFactor));
+    vec3 n=vec3(mix(previous(o+3u),current(o+3u),positionFactor),
+                mix(previous(o+4u),current(o+4u),positionFactor),
+                mix(previous(o+5u),current(o+5u),positionFactor));
+    n=dot(n,n)>1e-12 ? normalize(n) : vec3(0.0,1.0,0.0);
+    result[o+3u]=floatBitsToUint(n.x); result[o+4u]=floatBitsToUint(n.y); result[o+5u]=floatBitsToUint(n.z);
+    for(uint k=6u;k<9u;++k) result[o+k]=newWords[o+k];
+    result[o+9u]=floatBitsToUint(coverage(id));
+    result[o+10u]=floatBitsToUint(mix(oldValid ? previous(o+10u) : 0.0,
+                                      newValid ? current(o+10u) : 0.0,pc.factor));
+    uint oldPacked=oldWords[o+11u],newPacked=newWords[o+11u];
+    bool oldFlow=(oldPacked&0x04000000u)!=0u,newFlow=(newPacked&0x04000000u)!=0u;
+    uint flags=newPacked&0xfb000000u; // current canonical wet/solid, clear detail bit
+    uint payload;
+    if(oldFlow && newFlow) { payload=mixFoamPhase(oldPacked,newPacked,positionFactor); flags|=0x04000000u; }
+    else if(oldFlow || newFlow) {
+        bool chooseOld=positionFactor<0.5;
+        uint chosen=chooseOld ? oldPacked : newPacked;
+        payload=chosen&0x00ffffffu; flags|=chosen&0x04000000u;
+    } else {
+        vec3 oldColor=unpackUnorm4x8(oldPacked).rgb,newColor=unpackUnorm4x8(newPacked).rgb;
+        payload=packUnorm4x8(vec4(mix(oldColor,newColor,positionFactor),0.0));
+    }
+    result[o+11u]=payload|flags;
+    if(c.x+1u>=pc.nx || c.y+1u>=pc.nz) return;
+    uint a=c.y*pc.nx+c.x,b=a+1u,d=a+pc.nx+1u,e=a+pc.nx;
+    uint ids[6]=uint[6](a,b,e,b,d,e);
+    uint dst=(c.y*(pc.nx-1u)+c.x)*6u;
+    for(uint tri=0u;tri<2u;++tri) {
+        uint j=tri*3u;
+        bool owned=!(pc.seamMode==1u && c.x>=pc.seamX0 && c.x<pc.seamX1 && c.y>=pc.seamZ0 && c.y<pc.seamZ1);
+        bool wet=owned && coverage(ids[j])>0.5 && coverage(ids[j+1u])>0.5 && coverage(ids[j+2u])>0.5;
+        for(uint k=0u;k<3u;++k) indices[dst+j+k]=wet ? ids[j+k] : ids[j];
+    }
+}

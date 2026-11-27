@@ -1,0 +1,21 @@
+#version 460
+// Read the exact accepted solver depth and recolor a compact presentation
+// vertex. Geometry, foam, visibility and canonical wet/rock bits are untouched.
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Vertices { uint source[]; };
+layout(std430,set=0,binding=1) readonly buffer State { uint state[]; };
+layout(std430,set=0,binding=2) writeonly buffer Output { uint result[]; };
+layout(push_constant) uniform Push { uint count; } pc;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=pc.count) return;
+    uint o=i*12u;
+    for(uint k=0u;k<12u;++k) result[o+k]=source[o+k];
+    float depth=uintBitsToFloat(state[i*4u]);
+    vec3 color=vec3(1.0,0.0,1.0); // invalid scientific sample
+    if(!isnan(depth) && !isinf(depth) && depth>=0.0) {
+        float t=clamp(log2(1.0+depth)/log2(11.0),0.0,1.0);
+        color=mix(vec3(0.54,0.94,0.88),vec3(0.02,0.07,0.46),t);
+    }
+    result[o+11u]=packUnorm4x8(vec4(color,0.0)) | (source[o+11u]&0xff000000u);
+}

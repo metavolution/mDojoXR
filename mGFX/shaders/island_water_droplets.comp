@@ -1,0 +1,15 @@
+#version 460
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Input { uint source[]; };
+layout(set=0,binding=1,std430) writeonly buffer Output { uint instances[]; };
+layout(push_constant) uniform Push { uint count,sourceWordOffset; float radius; uint packed; } pc;
+void main() {
+    uint i=gl_GlobalInvocationID.x; if(i>=pc.count) return;
+    uint src=pc.sourceWordOffset+i*(pc.packed!=0u ? 16u : 4u), dst=i*16u;
+    if(pc.packed!=0u) { for(uint k=0u;k<16u;k++) instances[dst+k]=source[src+k]; return; }
+    instances[dst]=source[src]; instances[dst+1u]=source[src+1u]; instances[dst+2u]=source[src+2u];
+    instances[dst+3u]=floatBitsToUint(pc.radius);
+    for(uint k=4u;k<8u;k++) instances[dst+k]=floatBitsToUint(1.0);
+    instances[dst+8u]=floatBitsToUint(-1.0); instances[dst+9u]=floatBitsToUint(-1.0);
+    for(uint k=10u;k<16u;k++) instances[dst+k]=0u;
+}

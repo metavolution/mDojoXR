@@ -1,0 +1,28 @@
+#pragma once
+
+#include "app/AppOptions.h"
+#include "render/procedural/Room02sRecipe.h"
+
+namespace mdojo {
+
+inline void applyRoom02sVariant(AppOptions& options, std::string_view name) {
+    if (!procedural::isNamedRoom02s(name)) return;
+    const bool second = name == "room02s2";
+    options.roomAsset = second ? procedural::kRoom02s2Uri : procedural::kRoom02s1Uri;
+    options.proceduralRoom = options.forestRoom = options.forestAstraRoom = false;
+    options.room01sContent = Room01sContent::Reference;
+    options.room01sPrototype3 = false;
+    options.room01sGeometry = Room01sGeometry::Imported;
+    options.room01sRenderRecipe = second ? Room01sRenderRecipe::Direct4 : Room01sRenderRecipe::Direct2;
+    options.graphicsProfile = "mobile";
+    options.graphicsDetail = "high";
+    options.sceneTheme = SceneTheme::Off;
+    options.questEyeResolution = QuestEyeResolution::Quest3Panel;
+    options.questEyeRenderScale = options.sceneRenderScale = 1.0f;
+    options.questFoveation = QuestFoveationMode::Off;
+    options.directDitherEnabled = true;
+    options.visualGlow = true;
+    options.visualLed = options.visualStars = options.animatedDojo = false;
+}
+
+} // namespace mdojo

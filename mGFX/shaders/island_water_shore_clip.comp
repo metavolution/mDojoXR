@@ -1,0 +1,105 @@
+#version 460
+// Presentation-only cut of wet/dry triangles against the published bed.
+// Dry depth is zero, not a signed distance: continue the adjacent wet free
+// surface horizontally and intersect it with the linearly sampled bed edge.
+// This approximates contact only at the producer's bed resolution; it never
+// changes solver depth, volume, wetness, forcing or publication identity.
+layout(local_size_x=8,local_size_y=8) in;
+layout(std430,set=0,binding=0) readonly buffer Source { uint source[]; };
+layout(std430,set=0,binding=1) readonly buffer Bed { float bed[]; };
+layout(std430,set=0,binding=2) writeonly buffer Vertices { uint result[]; };
+layout(std430,set=0,binding=3) writeonly buffer Indices { uint indices[]; };
+// Display indices include temporal wet coverage. Ownership indices retain
+// grid triangles through dry cells but remain degenerate in the ocean hole.
+layout(std430,set=0,binding=4) readonly buffer DisplayIndices { uint displayIndices[]; };
+layout(std430,set=0,binding=5) readonly buffer OwnershipIndices { uint ownershipIndices[]; };
+layout(push_constant) uniform Push { uint nx,nz,seamMode,seamX0,seamX1,seamZ0,seamZ1; } pc;
+
+bool finiteValue(float x) { return !isnan(x) && !isinf(x); }
+bool wet(uint id) {
+    uint o=id*12u;
+    return uintBitsToFloat(source[o+9u])>0.5;
+}
+bool solid(uint id) { return (source[id*12u+11u]&0x02000000u)!=0u; }
+bool touchesSeam(uint id) {
+    uint x=id%pc.nx,z=id/pc.nx;
+    if(pc.seamMode==1u)
+        return ((x==pc.seamX0 || x==pc.seamX1) && z>=pc.seamZ0 && z<=pc.seamZ1) ||
+               ((z==pc.seamZ0 || z==pc.seamZ1) && x>=pc.seamX0 && x<=pc.seamX1);
+    if(pc.seamMode==2u) return x==0u || z==0u || x+1u==pc.nx || z+1u==pc.nz;
+    return false;
+}
+
+// Produce a new vertex from the wet endpoint's presentation attributes. Its
+// phase/colour/normal remain tied to an accepted wet sample; foam is not
+// invented at the boundary. XZ follows the sampled edge and Y is its contact.
+bool cut(uint wetId,uint dryId,uint outId) {
+    float h=uintBitsToFloat(source[wetId*12u+1u]);
+    float bw=bed[wetId],bd=bed[dryId];
+    if(!finiteValue(h) || !finiteValue(bw) || !finiteValue(bd) || h<=bw || bd<h || bd<=bw) return false;
+    float t=clamp((h-bw)/(bd-bw),0.0,1.0);
+    uint w=wetId*12u,d=dryId*12u,o=outId*12u;
+    for(uint k=0u;k<12u;++k) result[o+k]=source[w+k];
+    float wx=uintBitsToFloat(source[w]),wz=uintBitsToFloat(source[w+2u]);
+    float dx=uintBitsToFloat(source[d]),dz=uintBitsToFloat(source[d+2u]);
+    result[o]=floatBitsToUint(mix(wx,dx,t));
+    result[o+1u]=floatBitsToUint(h);
+    result[o+2u]=floatBitsToUint(mix(wz,dz,t));
+    return true;
+}
+void main() {
+    uvec2 c=gl_GlobalInvocationID.xy;
+    if(c.x>=pc.nx || c.y>=pc.nz) return;
+    uint id=c.y*pc.nx+c.x;
+    for(uint k=0u;k<12u;++k) result[id*12u+k]=source[id*12u+k];
+    if(c.x+1u>=pc.nx || c.y+1u>=pc.nz) return;
+    uint cell=c.y*(pc.nx-1u)+c.x;
+    for(uint tri=0u;tri<2u;++tri) {
+        uint base=cell*6u+tri*3u, dst=cell*12u+tri*6u;
+        uint ids[3]=uint[3](ownershipIndices[base],ownershipIndices[base+1u],ownershipIndices[base+2u]);
+        uint shown[3]=uint[3](displayIndices[base],displayIndices[base+1u],displayIndices[base+2u]);
+        bool owned=ids[0]!=ids[1] && ids[1]!=ids[2] && ids[2]!=ids[0];
+        bool visible=shown[0]!=shown[1] && shown[1]!=shown[2] && shown[2]!=shown[0];
+        // Keep the already selected triangle exactly, or retain its degenerate
+        // form when it lies in an excluded part of the paired ocean.
+        if(!owned) {
+            for(uint k=0u;k<6u;++k) indices[dst+k]=shown[0];
+            continue;
+        }
+        if(visible) {
+            indices[dst]=shown[0]; indices[dst+1u]=shown[1]; indices[dst+2u]=shown[2];
+            indices[dst+3u]=shown[0]; indices[dst+4u]=shown[0]; indices[dst+5u]=shown[0];
+            continue;
+        }
+        bool wet0=wet(ids[0]),wet1=wet(ids[1]),wet2=wet(ids[2]);
+        uint count=uint(wet0)+uint(wet1)+uint(wet2);
+        // Solid-column reconstruction has a distinct validity rule; preserve
+        // its existing conservative whole-triangle handling. An unexpected
+        // all-wet degenerate likewise stays degenerate.
+        // The two domains sample different beds at the shared interface.
+        // Retain their common whole-triangle mask there instead of inventing
+        // independently placed cut points and opening a paired-edge crack.
+        if(count==0u || count==3u || touchesSeam(ids[0]) || touchesSeam(ids[1]) || touchesSeam(ids[2]) ||
+           solid(ids[0]) || solid(ids[1]) || solid(ids[2])) {
+            for(uint k=0u;k<6u;++k) indices[dst+k]=shown[0];
+            continue;
+        }
+        uint polygon[4]; uint n=0u, cuts=0u; bool valid=count!=0u;
+        for(uint k=0u;k<3u && valid;++k) {
+            uint prev=ids[(k+2u)%3u],curr=ids[k]; bool pw=wet(prev),cw=wet(curr);
+            if(pw!=cw) {
+                uint extra=pc.nx*pc.nz+cell*4u+tri*2u+cuts++;
+                if(!cut(pw?prev:curr,pw?curr:prev,extra)) {valid=false;break;}
+                polygon[n++]=extra;
+            }
+            if(cw) polygon[n++]=curr;
+        }
+        if(!valid || n<3u) {
+            for(uint k=0u;k<6u;++k) indices[dst+k]=ids[0];
+        } else {
+            indices[dst]=polygon[0];indices[dst+1u]=polygon[1];indices[dst+2u]=polygon[2];
+            indices[dst+3u]=polygon[0];indices[dst+4u]=n==4u?polygon[2]:polygon[0];
+            indices[dst+5u]=n==4u?polygon[3]:polygon[0];
+        }
+    }
+}

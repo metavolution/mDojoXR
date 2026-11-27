@@ -1,0 +1,106 @@
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D inHdr;
+layout(set = 0, binding = 1) uniform sampler2D inVelocity;
+layout(set = 0, binding = 2) uniform sampler2D inHistory;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outResolved;
+layout(set = 0, binding = 4) uniform sampler2D inDepth;
+layout(push_constant) uniform TAAFrame { uint useHistory; } taaFrame;
+
+vec3 RGBToYCoCg(vec3 rgb) {
+    float y  = dot(rgb, vec3(0.25, 0.5, 0.25));
+    float co = dot(rgb, vec3(0.5, 0.0, -0.5));
+    float cg = dot(rgb, vec3(-0.25, 0.5, -0.25));
+    return vec3(y, co, cg);
+}
+
+vec3 YCoCgToRGB(vec3 ycocg) {
+    float y = ycocg.x;
+    float co = ycocg.y;
+    float cg = ycocg.z;
+    float r = y + co - cg;
+    float g = y + cg;
+    float b = y - co - cg;
+    return vec3(r, g, b);
+}
+
+vec3 sanitizeHDR(vec3 c) {
+    vec3 safe = mix(mix(c, vec3(0.0), isnan(c)), vec3(0.0), isinf(c));
+    return clamp(safe, vec3(0.0), vec3(65504.0));
+}
+
+void main() {
+    ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = textureSize(inHdr, 0);
+    if (coord.x >= size.x || coord.y >= size.y) return;
+
+    vec2 texelSize = 1.0 / vec2(size);
+    vec2 uv = (vec2(coord) + 0.5) * texelSize;
+    
+    vec4 current = texture(inHdr, uv);
+    current.rgb = sanitizeHDR(current.rgb);
+    if (isnan(current.a) || isinf(current.a)) current.a = 1.0;
+    // No descriptor or image with uninitialized history is sampled on cold
+    // start, a camera cut, or any other rejected predecessor.
+    if (taaFrame.useHistory == 0u) {
+        imageStore(outResolved, coord, current);
+        return;
+    }
+    vec3 cYCoCg = RGBToYCoCg(current.rgb);
+    
+    vec2 closestUV = uv;
+    float closestDepth = texture(inDepth, uv).r; 
+    
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            if (x == 0 && y == 0) {
+                m1 += cYCoCg;
+                m2 += cYCoCg * cYCoCg;
+                continue;
+            }
+            vec2 sampleUV = uv + vec2(x, y) * texelSize;
+            vec3 c = sanitizeHDR(texture(inHdr, sampleUV).rgb);
+            vec3 cY = RGBToYCoCg(c);
+            m1 += cY;
+            m2 += cY * cY;
+            
+            float d = texture(inDepth, sampleUV).r;
+            if (d < closestDepth) {
+                closestDepth = d;
+                closestUV = sampleUV;
+            }
+        }
+    }
+    
+    vec2 velocity = texture(inVelocity, closestUV).xy;
+    vec2 historyUv = uv - velocity;
+    if (any(isnan(historyUv)) || any(isinf(historyUv)) ||
+        any(lessThan(historyUv, vec2(0.0))) ||
+        any(greaterThan(historyUv, vec2(1.0)))) {
+        imageStore(outResolved, coord, current);
+        return;
+    }
+    
+    float N = 9.0;
+    vec3 mu = m1 / N;
+    vec3 sigma = sqrt(abs(m2 / N - mu * mu));
+    float gamma = 1.25;
+    vec3 cMin = mu - gamma * sigma;
+    vec3 cMax = mu + gamma * sigma;
+    
+    vec4 history = texture(inHistory, historyUv);
+    if (isnan(history.a) || isinf(history.a)) history.a = current.a;
+    vec3 hYCoCg = RGBToYCoCg(sanitizeHDR(history.rgb));
+    
+    hYCoCg = clamp(hYCoCg, cMin, cMax);
+    history.rgb = YCoCgToRGB(hYCoCg);
+    
+    float blendFactor = 0.9;
+    
+    vec4 resolved = mix(current, history, blendFactor);
+    imageStore(outResolved, coord, resolved);
+}
